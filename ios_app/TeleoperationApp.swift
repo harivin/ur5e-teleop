@@ -1,0 +1,248 @@
+import SwiftUI
+import ARKit
+import Network
+
+class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
+    @Published var message: String = "<Start> Initializing...!"
+    @Published var startTrack: Bool = false
+    @Published var startTrackPrevious: Bool = false
+
+    var session: ARSession = ARSession()
+    private var initialPoseSent: Bool = false
+    private var connection: NWConnection?
+
+    static let defaultIP = "10.29.144.90"
+    static let ipKey = "robot_ip"
+
+    var robotIP: String {
+        get { UserDefaults.standard.string(forKey: Self.ipKey) ?? Self.defaultIP }
+        set { UserDefaults.standard.set(newValue, forKey: Self.ipKey) }
+    }
+
+    override init() {
+        super.init()
+        session.delegate = self
+        setupARSession()
+        initializeSocket()
+    }
+
+    func setupARSession() {
+        let configuration = ARWorldTrackingConfiguration()
+        session.run(configuration)
+    }
+
+    func initializeSocket() {
+        connection?.cancel()
+        let host = NWEndpoint.Host(robotIP)
+        let port = NWEndpoint.Port(rawValue: 6789)!
+        connection = NWConnection(host: host, port: port, using: .udp)
+        connection?.start(queue: .global())
+        print("UDP connection started to \(robotIP):6789")
+    }
+
+    func sendData(_ data: String) {
+        guard let payload = data.data(using: .utf8) else { return }
+        connection?.send(content: payload, completion: .idempotent)
+    }
+
+    func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        guard startTrack || startTrackPrevious else { return }
+
+        let camera = frame.camera
+        let pose = camera.transform
+        let translation = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
+        let rotation = simd_quatf(pose)
+
+        let command: String
+        if !initialPoseSent {
+            command = "<Start>"
+        } else if startTrackPrevious && !startTrack {
+            command = "<End>"
+        } else {
+            command = "<Track>"
+        }
+
+        let poseData = "\(command) \(translation.x) \(translation.y) \(translation.z) \(rotation.vector.w) \(rotation.vector.x) \(rotation.vector.y) \(rotation.vector.z)"
+        message = poseData
+        print(poseData)
+
+        if isTrackingAccurate(frame) || command == "<End>" {
+            sendData(poseData)
+        }
+
+        if !initialPoseSent {
+            initialPoseSent = true
+        }
+
+        startTrackPrevious = startTrack
+        if !startTrack {
+            initialPoseSent = false
+        }
+    }
+
+    func isTrackingAccurate(_ frame: ARFrame) -> Bool {
+        switch frame.camera.trackingState {
+        case .normal:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+struct SettingsSheet: View {
+    @EnvironmentObject var arSessionManager: ARSessionManager
+    @Environment(\.dismiss) var dismiss
+    @State private var ipInput: String = ""
+
+    var body: some View {
+        NavigationView {
+            Form {
+                Section(header: Text("Robot IP Address")) {
+                    TextField("e.g. 192.168.0.100", text: $ipInput)
+                        .keyboardType(.decimalPad)
+                        .autocorrectionDisabled()
+                }
+                Section {
+                    Text("Current: \(arSessionManager.robotIP)")
+                        .foregroundColor(.secondary)
+                }
+            }
+            .navigationTitle("Settings")
+            .navigationBarItems(
+                leading: Button("Cancel") { dismiss() },
+                trailing: Button("Save") {
+                    let trimmed = ipInput.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        arSessionManager.robotIP = trimmed
+                        arSessionManager.initializeSocket()
+                    }
+                    dismiss()
+                }
+            )
+        }
+        .onAppear { ipInput = arSessionManager.robotIP }
+    }
+}
+
+struct ContentView: View {
+    @StateObject private var arSessionManager = ARSessionManager()
+    @State private var showSettings = false
+
+    var body: some View {
+        ZStack {
+            ARViewContainer(session: arSessionManager.session)
+                .edgesIgnoringSafeArea(.all)
+            VStack {
+                HStack {
+                    Spacer()
+                    Button(action: { showSettings = true }) {
+                        Image(systemName: "gearshape.fill")
+                            .font(.title2)
+                            .padding()
+                            .foregroundColor(.white)
+                    }
+                }
+                ControlButtons()
+                    .padding(.top, 48)
+                Spacer()
+                StartTeleopButton()
+                    .padding(.bottom, 384)
+            }
+        }
+        .environmentObject(arSessionManager)
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet()
+                .environmentObject(arSessionManager)
+        }
+    }
+}
+
+struct ARViewContainer: UIViewRepresentable {
+    let session: ARSession
+
+    func makeUIView(context: Context) -> ARSCNView {
+        let view = ARSCNView()
+        view.session = session
+        return view
+    }
+
+    func updateUIView(_ uiView: ARSCNView, context: Context) {}
+}
+
+struct StartTeleopButton: View {
+    @EnvironmentObject var arSessionManager: ARSessionManager
+    @State private var isPressed = false
+
+    var body: some View {
+        Button(action: {}) {
+            Text("Start Teleop")
+                .frame(width: 200, height: 100)
+                .background(isPressed ? Color.gray : Color.blue)
+                .foregroundColor(.white)
+                .cornerRadius(10)
+                .scaleEffect(isPressed ? 0.9 : 1.0)
+        }
+        .simultaneousGesture(
+            DragGesture(minimumDistance: 0)
+                .onChanged { _ in
+                    if !arSessionManager.startTrack {
+                        arSessionManager.startTrack = true
+                        print("Start Teleop button pressed")
+                        withAnimation(.easeInOut(duration: 0.1)) {
+                            isPressed = true
+                        }
+                    }
+                }
+                .onEnded { _ in
+                    if arSessionManager.startTrack {
+                        arSessionManager.startTrack = false
+                        print("Start Teleop button released")
+                        withAnimation(.easeInOut(duration: 0.1)) {
+                            isPressed = false
+                        }
+                    }
+                }
+        )
+    }
+}
+
+struct ControlButtons: View {
+    @EnvironmentObject var arSessionManager: ARSessionManager
+    @State private var gripperState: String = "Close Gripper"
+
+    var body: some View {
+        VStack {
+            Button(action: {
+                if gripperState == "Close Gripper" {
+                    print("Closing Gripper")
+                    gripperState = "Open Gripper"
+                    arSessionManager.sendData("<Gripper>")
+                } else {
+                    print("Opening Gripper")
+                    gripperState = "Close Gripper"
+                    arSessionManager.sendData("<Gripper>")
+                }
+            }) {
+                Text(gripperState)
+            }
+            .padding()
+
+            Button(action: {
+                arSessionManager.sendData("<Reset>")
+            }) {
+                Text("Reset")
+            }
+            .padding()
+        }
+    }
+}
+
+@main
+struct TeleoperationApp: App {
+    var body: some Scene {
+        WindowGroup {
+            ContentView()
+        }
+    }
+}
