@@ -5,9 +5,9 @@ import time
 import copy
 import threading
 from typing import Dict
+from scipy.spatial.transform import Rotation
 from telemoma.human_interface.teleop_core import BaseTeleopInterface, TeleopAction, TeleopObservation
 from telemoma.utils.general_utils import run_threaded_command
-from telemoma.utils.transformations import quat_diff, quat_to_euler
 
 
 BUFFER_SIZE = 4096
@@ -147,10 +147,12 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.running = True
 
         self.position_gain = 0.5
-        self.rotation_gain = 0.5
         self.coordinate_change = np.array([[1, 0, 0],
                                             [0, 0, -1],
                                             [0, 1, 0]])
+        # Flip any sign to -1 if that rotation axis is inverted during trial and error
+        # [rotation around phone long axis, around short axis, around vertical axis]
+        self.rot_signs = np.array([1.0, 1.0, 1.0])
 
         self.target_gripper = {'right': 1, 'left': 1}
 
@@ -197,15 +199,14 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
     def _update_internal_state(self):
         while self.running:
-                pose, _ = self.phone_reader.get_pose()
             try:
+                pose, _ = self.phone_reader.get_pose()
                 for side in pose:
                     if pose[side] is None:
                         self._state[side]["movement_enabled"] = False
                         self._state[side]["controller_on"] = False
                         continue
-                    else:
-                        self._state[side]["controller_on"] = True
+                    self._state[side]["controller_on"] = True
                     command, pos, quat = pose[side]['command'], pose[side]['pos'], pose[side]['quat']
 
                     self._state[side]["movement_enabled"] = command in ['<Start>', '<Track>']
@@ -215,8 +216,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     self._state[side]["gripper_toggle"] = new_gripper or self._state[side]["gripper_toggle"]
                     self._state[side]['command'] = command
                     self._state[side]['pos']  = self.coordinate_change @ pos * self.position_gain
-                    self._state[side]['quat'] = np.r_[self.coordinate_change @ quat[:3], quat[3]]
-                    # print(quat_to_euler(quat))
+                    self._state[side]['quat'] = quat  # raw ARKit quaternion [x,y,z,w]
             except ValueError as e:
                 print(e)
             except IndexError as e:
@@ -251,11 +251,16 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 target_pos_offset = (phone_state["pos"] - self.phone_origin[side]["pos"])
                 pos_action = target_pos_offset - robot_pos_offset
 
-                # Calculate Euler Action #
-                robot_quat_offset = quat_diff(robot_quat, self.robot_origin[side]["quat"])
-                target_quat_offset = quat_diff(phone_state["quat"], self.phone_origin[side]["quat"])
-                quat_action = quat_diff(target_quat_offset, robot_quat_offset)
-                euler_action = quat_to_euler(quat_action)
+                # Rotation: delta from start in phone's frame, mapped to robot EEF frame
+                # Assumes phone axes at Start align with robot EEF axes
+                # Flip rot_signs entries to -1 if an axis is inverted during testing
+                R_p0 = Rotation.from_quat(self.phone_origin[side]["quat"])
+                R_p  = Rotation.from_quat(phone_state["quat"])
+                R_r0 = Rotation.from_quat(self.robot_origin[side]["quat"])
+                R_r  = Rotation.from_quat(robot_quat)
+                delta_phone = (R_p0.inv() * R_p).as_euler('xyz') * self.rot_signs
+                delta_robot = (R_r0.inv() * R_r).as_euler('xyz')
+                euler_action = delta_phone - delta_robot
                 delta_action = np.concatenate((pos_action, euler_action))
             elif phone_state['command'] == '<Reset>':
                 delta_action = np.full(6, -1)
