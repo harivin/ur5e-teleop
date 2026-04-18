@@ -13,7 +13,7 @@ ROS2 Humble teleoperation framework for the UR5e arm + Robotiq Hand-E gripper. C
 ```bash
 sudo apt update && sudo apt install -y \
   locales curl software-properties-common apt-transport-https wget \
-  git python3-pip python3-tk build-essential \
+  git python3-pip build-essential \
   python3-colcon-common-extensions python3-rosdep
 ```
 
@@ -53,13 +53,14 @@ source install/setup.bash
 ## Running
 
 ```bash
-source /opt/ros/humble/setup.bash
-source ~/ros2_ws/install/setup.bash
-cd ~/ros2_ws/src/teleop_mit/src
-python3 -m UR.main_UR --robot_ip <robot_ip>
+ros2 launch teleop_mit teleop.launch.py
+# or with a different IP:
+ros2 launch teleop_mit teleop.launch.py robot_ip:=192.168.0.101
 ```
 
 Robot must be powered on and in **Remote Control** mode on the teach pendant. The gripper node launches automatically.
+
+> Add `source /opt/ros/humble/setup.bash` and `source ~/ros2_ws/install/setup.bash` to `~/.bashrc` so you don't need to run them each session.
 
 ---
 
@@ -78,4 +79,4 @@ cd ~/ros2_ws && colcon build --packages-select teleop_mit && source install/setu
 - Control runs at 60 Hz via `ur-rtde` `servoL` — the ROS2 UR driver is not used
 - Robot IP default: `192.168.0.101`
 - Gripper connects on TCP port `63352` at the robot IP
-- To change input config, edit `teleop_mit/src/telemoma/telemoma/configs/only_mobile_phone.py` or pass `--teleop_config <path>` at launch
+- To change input config, edit `teleop_mit/src/telemoma/telemoma/configs/only_mobile_phone.py`

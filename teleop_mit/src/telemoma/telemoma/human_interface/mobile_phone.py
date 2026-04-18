@@ -64,6 +64,8 @@ class iPhoneReader:
                 continue
             try:
                 data, _ = self.socket[side].recvfrom(BUFFER_SIZE)
+            except OSError:
+                continue
             except socket.timeout:
                 if self.connected[side] and self.stats[side]['last_recv'] is not None:
                     if time.time() - self.stats[side]['last_recv'] > self.disconnect_threshold:

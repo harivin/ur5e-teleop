@@ -3,12 +3,12 @@
 import rclpy
 import threading
 from pathlib import Path
+import telemoma
 from telemoma.human_interface.teleop_policy import TeleopPolicy
 from importlib.machinery import SourceFileLoader
 from .ur_core import UR5e
 
-_DEFAULT_CONFIG = str(Path(__file__).parent.parent /
-                      'telemoma/telemoma/configs/only_mobile_phone.py')
+_DEFAULT_CONFIG = str(Path(telemoma.__path__[0]) / 'configs' / 'only_mobile_phone.py')
 
 class TelemomaController:
     def __init__(self, start_node=True, teleop_config_path=None, robot_ip="192.168.0.101"):
