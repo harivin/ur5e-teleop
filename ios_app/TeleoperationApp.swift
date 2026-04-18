@@ -6,6 +6,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var message: String = "<Start> Initializing...!"
     @Published var startTrack: Bool = false
     @Published var startTrackPrevious: Bool = false
+    @Published var experimentRunning: Bool = false
 
     var session: ARSession = ARSession()
     private var initialPoseSent: Bool = false
@@ -43,6 +44,18 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     func sendData(_ data: String) {
         guard let payload = data.data(using: .utf8) else { return }
         connection?.send(content: payload, completion: .idempotent)
+    }
+
+    func startExperiment() {
+        experimentRunning = true
+        sendData("<ExpStart>")
+        print("Experiment started")
+    }
+
+    func stopExperiment() {
+        experimentRunning = false
+        sendData("<ExpStop>")
+        print("Experiment stopped")
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -135,6 +148,8 @@ struct ContentView: View {
                 .edgesIgnoringSafeArea(.all)
             VStack {
                 HStack {
+                    ExperimentButton()
+                        .padding(.leading)
                     Spacer()
                     Button(action: { showSettings = true }) {
                         Image(systemName: "gearshape.fill")
@@ -168,6 +183,55 @@ struct ARViewContainer: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ARSCNView, context: Context) {}
+}
+
+struct ExperimentButton: View {
+    @EnvironmentObject var arSessionManager: ARSessionManager
+    @State private var elapsedSeconds: Int = 0
+    @State private var timer: Timer? = nil
+
+    var timeString: String {
+        let m = elapsedSeconds / 60
+        let s = elapsedSeconds % 60
+        return String(format: "%02d:%02d", m, s)
+    }
+
+    var body: some View {
+        Button(action: {
+            if arSessionManager.experimentRunning {
+                timer?.invalidate()
+                timer = nil
+                elapsedSeconds = 0
+                arSessionManager.stopExperiment()
+            } else {
+                elapsedSeconds = 0
+                timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
+                    elapsedSeconds += 1
+                }
+                arSessionManager.startExperiment()
+            }
+        }) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(arSessionManager.experimentRunning ? Color.red : Color.green)
+                    .frame(width: 10, height: 10)
+                if arSessionManager.experimentRunning {
+                    Text(timeString)
+                        .monospacedDigit()
+                        .foregroundColor(.white)
+                        .fontWeight(.semibold)
+                } else {
+                    Text("Record")
+                        .foregroundColor(.white)
+                        .fontWeight(.semibold)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(Color.black.opacity(0.5))
+            .cornerRadius(20)
+        }
+    }
 }
 
 struct StartTeleopButton: View {
