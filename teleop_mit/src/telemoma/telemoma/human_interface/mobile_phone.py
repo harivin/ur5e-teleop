@@ -137,22 +137,13 @@ class iPhoneReader:
             print("Socket Closed")
 
 class MobilePhonePolicy(BaseTeleopInterface):
-    def __init__(self, address: str, port: Dict[str, int] = None) -> None:
-
-        self.position = None
-        self.rotation = None
-        self.start_input_position = None
-        self.start_input_rotation = None
+    def __init__(self, address: str, port: Dict[str, int] = None,
+                 coordinate_change: np.ndarray = None, rot_matrix: np.ndarray = None) -> None:
 
         self.running = True
-
         self.position_gain = 0.5
-        self.coordinate_change = np.array([[1, 0, 0],
-                                            [0, 0, -1],
-                                            [0, 1, 0]])
-        # Flip any sign to -1 if that rotation axis is inverted during trial and error
-        # [rotation around phone long axis, around short axis, around vertical axis]
-        self.rot_signs = np.array([1.0, 1.0, 1.0])
+        self.coordinate_change = coordinate_change if coordinate_change is not None else np.eye(3)
+        self.rot_matrix = rot_matrix if rot_matrix is not None else np.eye(3)
 
         self.target_gripper = {'right': 1, 'left': 1}
 
@@ -215,7 +206,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     new_gripper = command == '<Gripper>'
                     self._state[side]["gripper_toggle"] = new_gripper or self._state[side]["gripper_toggle"]
                     self._state[side]['command'] = command
-                    self._state[side]['pos']  = self.coordinate_change @ pos * self.position_gain
+                    self._state[side]['pos']  = pos  # raw ARKit position
                     self._state[side]['quat'] = quat  # raw ARKit quaternion [x,y,z,w]
             except ValueError as e:
                 print(e)
@@ -240,27 +231,29 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     if np.linalg.norm(phone_state["quat"][:3]) > 0.01:
                         self.robot_origin[side] = {"pos": robot_pos, "quat": robot_quat}
                         self.phone_origin[side] = {"pos": phone_state["pos"], "quat": phone_state["quat"]}
-                        print(quat_to_euler(phone_state["quat"],True))
+
                         self.reset_origin[side] = False
 
                 if self.robot_origin[side] is None or self.phone_origin[side] is None:
                     return None
 
-                # Calculate Positional Action #
-                robot_pos_offset = robot_pos - self.robot_origin[side]["pos"]
-                target_pos_offset = (phone_state["pos"] - self.phone_origin[side]["pos"])
-                pos_action = target_pos_offset - robot_pos_offset
-
-                # Rotation: delta from start in phone's frame, mapped to robot EEF frame
-                # Assumes phone axes at Start align with robot EEF axes
-                # Flip rot_signs entries to -1 if an axis is inverted during testing
+                # Shared rotation objects
                 R_p0 = Rotation.from_quat(self.phone_origin[side]["quat"])
                 R_p  = Rotation.from_quat(phone_state["quat"])
                 R_r0 = Rotation.from_quat(self.robot_origin[side]["quat"])
                 R_r  = Rotation.from_quat(robot_quat)
-                delta_phone = (R_p0.inv() * R_p).as_euler('xyz') * self.rot_signs
-                delta_robot = (R_r0.inv() * R_r).as_euler('xyz')
-                euler_action = delta_phone - delta_robot
+
+                # Position: delta in ARKit world frame → rotate into phone-local frame
+                # (cancels ARKit yaw so mapping is consistent across app restarts)
+                delta_world = phone_state["pos"] - self.phone_origin[side]["pos"]
+                delta_local = R_p0.inv().apply(delta_world)
+                target_pos_offset = self.coordinate_change @ delta_local * self.position_gain
+                robot_pos_offset = robot_pos - self.robot_origin[side]["pos"]
+                pos_action = target_pos_offset - robot_pos_offset
+
+                phone_euler = self.rot_matrix @ (R_p0.inv() * R_p).as_euler('xyz')
+                R_desired = Rotation.from_euler('xyz', phone_euler) * R_r0
+                euler_action = (R_desired * R_r.inv()).as_euler('xyz')
                 delta_action = np.concatenate((pos_action, euler_action))
             elif phone_state['command'] == '<Reset>':
                 delta_action = np.full(6, -1)
