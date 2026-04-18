@@ -1,0 +1,43 @@
+running egg_info
+creating ../build/teleop_mit/teleop_mit.egg-info
+writing ../build/teleop_mit/teleop_mit.egg-info/PKG-INFO
+writing dependency_links to ../build/teleop_mit/teleop_mit.egg-info/dependency_links.txt
+writing entry points to ../build/teleop_mit/teleop_mit.egg-info/entry_points.txt
+writing requirements to ../build/teleop_mit/teleop_mit.egg-info/requires.txt
+writing top-level names to ../build/teleop_mit/teleop_mit.egg-info/top_level.txt
+writing manifest file '../build/teleop_mit/teleop_mit.egg-info/SOURCES.txt'
+reading manifest file '../build/teleop_mit/teleop_mit.egg-info/SOURCES.txt'
+writing manifest file '../build/teleop_mit/teleop_mit.egg-info/SOURCES.txt'
+running build
+running build_py
+creating /home/leapgroup/ros2_ws/src/build/teleop_mit/build
+creating /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib
+creating /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR
+copying src/UR/__init__.py -> /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR
+copying src/UR/main_UR.py -> /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR
+copying src/UR/teleop_controller.py -> /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR
+copying src/UR/ur_core.py -> /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR
+running install
+running install_lib
+creating /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR
+copying /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR/__init__.py -> /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR
+copying /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR/main_UR.py -> /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR
+copying /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR/teleop_controller.py -> /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR
+copying /home/leapgroup/ros2_ws/src/build/teleop_mit/build/lib/UR/ur_core.py -> /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR
+byte-compiling /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR/__init__.py to __init__.cpython-310.pyc
+byte-compiling /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR/main_UR.py to main_UR.cpython-310.pyc
+byte-compiling /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR/teleop_controller.py to teleop_controller.cpython-310.pyc
+byte-compiling /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/UR/ur_core.py to ur_core.cpython-310.pyc
+running install_data
+creating /home/leapgroup/ros2_ws/src/install/teleop_mit/share/ament_index
+creating /home/leapgroup/ros2_ws/src/install/teleop_mit/share/ament_index/resource_index
+creating /home/leapgroup/ros2_ws/src/install/teleop_mit/share/ament_index/resource_index/packages
+copying resource/teleop_mit -> /home/leapgroup/ros2_ws/src/install/teleop_mit/share/ament_index/resource_index/packages
+copying package.xml -> /home/leapgroup/ros2_ws/src/install/teleop_mit/share/teleop_mit
+creating /home/leapgroup/ros2_ws/src/install/teleop_mit/share/teleop_mit/launch
+copying launch/teleop.launch.py -> /home/leapgroup/ros2_ws/src/install/teleop_mit/share/teleop_mit/launch
+running install_egg_info
+Copying ../build/teleop_mit/teleop_mit.egg-info to /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/python3.10/site-packages/teleop_mit-0.0.0-py3.10.egg-info
+running install_scripts
+Installing main_ur script to /home/leapgroup/ros2_ws/src/install/teleop_mit/lib/teleop_mit
+writing list of installed files to '/home/leapgroup/ros2_ws/src/build/teleop_mit/install.log'

@@ -1,4 +1,5 @@
 import time
+import threading
 import numpy as np
 
 from rclpy.node import Node
@@ -44,7 +45,17 @@ class UR5e:
         self.last_step        = np.zeros(6)  # last velocity for coasting
         self.coast_steps      = 0            # remaining coast cycles
 
-        self._init_rtde()
+        # tracks connection state for auto reconnection after collision
+        self.connected = False
+        self._reconnecting = False
+
+        # Retry startup connection
+        while not self.connected:
+            try:
+                self._init_rtde()
+            except Exception as e:
+                self.logger.warn(f"Initial RTDE connect failed, retrying in 2s: {e}")
+                time.sleep(2.0)
         self._init_ros()
         self.logger.info("UR5e ready.")
 
@@ -52,7 +63,30 @@ class UR5e:
         self.logger.info(f"Connecting to robot at {self.robot_ip} via RTDE...")
         self.rtde_r = rtde_receive.RTDEReceiveInterface(self.robot_ip)
         self.rtde_c = rtde_control.RTDEControlInterface(self.robot_ip)
+        self.connected = True
         self.logger.info("RTDE connected.")
+
+    # creates background thread to keep retrying reconnect without interfering with main control loop
+    def _reconnect_loop(self):
+        self._reconnecting = True
+        try:
+            self.rtde_c.disconnect()
+        except Exception:
+            pass
+        try:
+            self.rtde_r.disconnect()
+        except Exception:
+            pass
+        while not self.connected:
+            try:
+                self._init_rtde()
+                self.interp_remaining = np.zeros(6)
+                self.interp_steps = 0
+                self.coast_steps = 0
+            except Exception as e:
+                self.logger.warn(f"Reconnect failed, retrying in 2s: {e}")
+                time.sleep(2.0)
+        self._reconnecting = False
 
     def _init_ros(self):
         self.eef_pub = self.node.create_publisher(PoseStamped, '/eef_pose', 5)
@@ -85,7 +119,8 @@ class UR5e:
         self.coast_steps  = 0  # new packet arrived, no need to coast
 
     def _stream(self):
-        "Apply one interpolation step every control cycle."
+        if not self.connected:  # skip while reconnection
+            return
         try:
             current = self.rtde_r.getActualTCPPose()
 
@@ -111,10 +146,15 @@ class UR5e:
             else:
                 target_pose = list(current)
 
-            self.rtde_c.servoL(target_pose, SERVO_SPEED, SERVO_ACCEL,
-                               1.0 / CONTROL_FREQ, SERVO_LOOKAHEAD, SERVO_GAIN)
+            ok = self.rtde_c.servoL(target_pose, SERVO_SPEED, SERVO_ACCEL,
+                                    1.0 / CONTROL_FREQ, SERVO_LOOKAHEAD, SERVO_GAIN)
+            if not ok:
+                raise RuntimeError("servoL failed")
         except Exception as e:
-            self.logger.warn(f"stream failed: {e}")
+            self.logger.warn(f"RTDE disconnected: {e}")
+            self.connected = False
+            if not self._reconnecting:
+                threading.Thread(target=self._reconnect_loop, daemon=True).start()
 
     def close_gripper(self, close=True):
         if self.gripper_client.service_is_ready():
@@ -127,7 +167,7 @@ class UR5e:
 
     # ------------------------------------------------------------------
     def step(self, action):
-        if self.arm_enabled and action is not None:
+        if self.arm_enabled and self.connected and action is not None:
             right_hand = action.get('right', None)
 
             if right_hand is not None and len(right_hand) >= 8:
