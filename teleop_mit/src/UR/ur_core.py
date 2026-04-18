@@ -77,6 +77,9 @@ class UR5e:
             self.rtde_r.disconnect()
         except Exception:
             pass
+        self.rtde_c = None
+        self.rtde_r = None
+        time.sleep(3.0)
         while not self.connected:
             try:
                 self._init_rtde()
@@ -104,6 +107,13 @@ class UR5e:
             return np.concatenate([pos, quat])
         except Exception:
             return np.zeros(7)
+
+    @property
+    def joint_positions(self):
+        try:
+            return np.array(self.rtde_r.getActualQ())
+        except Exception:
+            return np.zeros(6)
 
     # ------------------------------------------------------------------
     def _queue_delta(self, delta_pos, delta_euler):

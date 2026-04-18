@@ -148,6 +148,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.rot_matrix = rot_matrix if rot_matrix is not None else np.eye(3)
 
         self.target_gripper = {'right': 1, 'left': 1}
+        self.experiment_running = False  # NEW
 
         self.phone_reader = iPhoneReader(address, port)
         self.reset_state()
@@ -202,14 +203,26 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     self._state[side]["controller_on"] = True
                     command, pos, quat = pose[side]['command'], pose[side]['pos'], pose[side]['quat']
 
+                    if command == '<ExpStart>':  # NEW
+                        if not self.experiment_running:
+                            self.experiment_running = True
+                            print('[EXPERIMENT] Started')
+                        continue
+                    if command == '<ExpStop>':  # NEW
+                        if self.experiment_running:
+                            self.experiment_running = False
+                            print('[EXPERIMENT] Stopped')
+                        continue
+
                     self._state[side]["movement_enabled"] = command in ['<Start>', '<Track>']
                     self.reset_origin[side] = self.reset_origin[side] or (command == '<Start>')
 
                     new_gripper = command == '<Gripper>'
                     self._state[side]["gripper_toggle"] = new_gripper or self._state[side]["gripper_toggle"]
                     self._state[side]['command'] = command
-                    self._state[side]['pos']  = pos  # raw ARKit position
-                    self._state[side]['quat'] = quat  # raw ARKit quaternion [x,y,z,w]
+                    if command in ['<Start>', '<Track>', '<End>']:
+                        self._state[side]['pos']  = pos
+                        self._state[side]['quat'] = quat
             except ValueError as e:
                 print(e)
             except IndexError as e:
