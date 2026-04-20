@@ -301,10 +301,15 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 phone_euler = self.rot_matrix @ (R_p0.inv() * R_p).as_euler('xyz')
                 R_desired = Rotation.from_euler('xyz', phone_euler) * R_r0
                 euler_action = (R_desired * R_r.inv()).as_euler('xyz')
+                if np.linalg.norm(pos_action) < 0.002:
+                    pos_action = np.zeros(3)
                 delta_action = np.concatenate((pos_action, euler_action))
 
             elif phone_state['command'] == '<Reset>':
                 delta_action = np.full(6, -1)
+                self.robot_origin[side] = None
+                self.phone_origin[side] = None
+                self._state[side]['vel'] = None
 
             if phone_state["gripper_toggle"]:
                 self.target_gripper[side] = 1 - int(robot_obs["gripper_position"] > 0.5)

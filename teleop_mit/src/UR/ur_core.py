@@ -54,6 +54,7 @@ class UR5e:
 
         self.rot_locked = False
         self.locked_rotvec = None
+        self.locked_yaw = 0.0
 
         while not self.connected:
             try:
@@ -91,6 +92,11 @@ class UR5e:
                 self.interp_remaining = np.zeros(6)
                 self.interp_steps = 0
                 self.coast_steps = 0
+                self.interp_remaining = np.zeros(6)
+                self.interp_steps = 0
+                self.last_step = np.zeros(6)
+                self.coast_steps = 0
+                time.sleep(1.0)
             except Exception as e:
                 self.logger.warn(f"Reconnect failed, retrying in 2s: {e}")
                 time.sleep(2.0)
@@ -146,7 +152,7 @@ class UR5e:
 
     def _queue_delta(self, delta_pos, delta_euler):
         dp = np.clip(delta_pos * LINEAR_SCALE, -MAX_POS_DELTA, MAX_POS_DELTA)
-        de = np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
+        de = np.zeros(3) if self.rot_locked else np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
         self.interp_remaining[:3] = dp
         self.interp_remaining[3:] = de
         self.interp_steps = INTERP_N
@@ -171,20 +177,22 @@ class UR5e:
             else:
                 step = None
 
-            if step is not None:
+            if self.rot_locked and self.locked_rotvec is not None:
+                locked_rot = self.locked_rotvec
+                if step is not None:
+                    step = step * self._joint_scale()
+                    target_pos = np.array(current[:3]) + step[:3]
+                else:
+                    target_pos = np.array(current[:3])
+                target_pose = np.concatenate([target_pos, locked_rot]).tolist()
+            elif step is not None:
                 step = step * self._joint_scale()
                 target_pos = np.array(current[:3]) + step[:3]
-                if self.rot_locked and self.locked_rotvec is not None:
-                    target_pose = np.concatenate([target_pos, self.locked_rotvec]).tolist()
-                else:
-                    R_delta = Rotation.from_euler('xyz', step[3:])
-                    R_target = R_delta * Rotation.from_rotvec(current[3:])
-                    target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
+                R_delta = Rotation.from_euler('xyz', step[3:])
+                R_target = R_delta * Rotation.from_rotvec(current[3:])
+                target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
             else:
-                if self.rot_locked and self.locked_rotvec is not None:
-                    target_pose = list(current[:3]) + self.locked_rotvec.tolist()
-                else:
-                    target_pose = list(current)
+                target_pose = list(current)
 
             ok = self.rtde_c.servoL(target_pose, SERVO_SPEED, SERVO_ACCEL,
                                     1.0 / CONTROL_FREQ, SERVO_LOOKAHEAD, SERVO_GAIN)
@@ -216,16 +224,18 @@ class UR5e:
                     self.interp_remaining = np.zeros(6)
                     self.interp_steps = 0
                     self.rtde_c.servoStop()
-                    self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.5, acceleration=0.5)
+                    self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
                 else:
                     if len(right_hand) >= 9 and right_hand[8] == 1 and not self.rot_locked:
                         current = self.rtde_r.getActualTCPPose()
                         self.locked_rotvec = self._snap_to_nearest_90(current[3:])
+                        self.locked_yaw = 0.0
                         self.rot_locked = True
                         self.logger.info(f"Rotation locked: {np.round(self.locked_rotvec, 3)}")
                     elif len(right_hand) >= 9 and right_hand[8] == 0 and self.rot_locked:
                         self.rot_locked = False
                         self.locked_rotvec = None
+                        self.locked_yaw = 0.0
                         self.logger.info("Rotation unlocked")
                     if right_hand[7] == 1:
                         self._queue_delta(right_hand[:3], right_hand[3:6])
