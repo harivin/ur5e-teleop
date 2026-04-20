@@ -67,7 +67,7 @@ class ExperimentLogger:
                  joints=np.array(self.joint_positions),
                  events=ev)
         print(f'[LOGGER] Saved {len(self.timestamps)} samples → {npz_path}')
-        replay_script = self.save_dir.parent / 'replay.py'
+        replay_script = Path(__file__).parents[2] / 'scripts' / 'replay.py'
         if replay_script.exists():
             subprocess.Popen(['python3', str(replay_script), str(npz_path)])
 

@@ -1,5 +1,6 @@
 import time
 import threading
+import gc
 import numpy as np
 
 from rclpy.node import Node
@@ -27,6 +28,10 @@ MAX_ROT_DELTA = 0.05
 
 INTERP_N = 1
 COAST_N = 6
+
+# UR5e joint limits and soft margin (radians)
+JOINT_LIMITS = np.array([6.28, 6.28, 3.14, 6.28, 6.28, 6.28])
+JOINT_SOFT_MARGIN = 0.3
 
 
 class UR5e:
@@ -75,7 +80,8 @@ class UR5e:
             pass
         self.rtde_c = None
         self.rtde_r = None
-        time.sleep(3.0)
+        gc.collect()
+        time.sleep(5.0)
         while not self.connected:
             try:
                 self._init_rtde()
@@ -111,6 +117,20 @@ class UR5e:
         except Exception:
             return np.zeros(6)
 
+    def _joint_scale(self):
+        try:
+            q = np.abs(self.rtde_r.getActualQ())
+            dists = JOINT_LIMITS - q
+            min_dist = np.min(dists)
+            if min_dist < JOINT_SOFT_MARGIN:
+                scale = max(0.0, min_dist / JOINT_SOFT_MARGIN)
+                if min_dist < 0.05:
+                    self.logger.warn(f"Joint near limit: {np.round(q, 2)}")
+                return scale
+        except Exception:
+            pass
+        return 1.0
+
     def _queue_delta(self, delta_pos, delta_euler):
         dp = np.clip(delta_pos * LINEAR_SCALE, -MAX_POS_DELTA, MAX_POS_DELTA)
         de = np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
@@ -139,6 +159,7 @@ class UR5e:
                 step = None
 
             if step is not None:
+                step = step * self._joint_scale()
                 target_pos = np.array(current[:3]) + step[:3]
                 R_delta = Rotation.from_euler('xyz', step[3:])
                 R_target = R_delta * Rotation.from_rotvec(current[3:])
