@@ -106,7 +106,7 @@ class UR5e:
             quat = Rotation.from_rotvec(pose[3:]).as_quat()
             return np.concatenate([pos, quat])
         except Exception:
-            return np.zeros(7)
+            return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
 
     @property
     def joint_positions(self):
@@ -117,16 +117,14 @@ class UR5e:
 
     # ------------------------------------------------------------------
     def _queue_delta(self, delta_pos, delta_euler):
-        "Add a new phone packet's delta to the interpolation queue."
         dp = np.clip(delta_pos   * LINEAR_SCALE,  -MAX_POS_DELTA, MAX_POS_DELTA)
         de = np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
         self.interp_remaining[:3] += dp
         self.interp_remaining[3:] += de
-        # Cap so queue can't grow unboundedly if phone moves fast
         self.interp_remaining[:3] = np.clip(self.interp_remaining[:3], -MAX_POS_DELTA * 2, MAX_POS_DELTA * 2)
         self.interp_remaining[3:] = np.clip(self.interp_remaining[3:], -MAX_ROT_DELTA * 2, MAX_ROT_DELTA * 2)
         self.interp_steps = INTERP_N
-        self.coast_steps  = 0  # new packet arrived, no need to coast
+        self.coast_steps  = 0
 
     def _stream(self):
         if not self.connected:  # skip while reconnection

@@ -4,6 +4,7 @@ import numpy as np
 import time
 import copy
 import threading
+from queue import Queue, Empty
 from typing import Dict
 from scipy.spatial.transform import Rotation
 from telemoma.human_interface.teleop_core import BaseTeleopInterface, TeleopAction, TeleopObservation
@@ -11,6 +12,7 @@ from telemoma.utils.general_utils import run_threaded_command
 
 
 BUFFER_SIZE = 4096
+JITTER_QUEUE_SIZE = 1  # max buffered packets per side (~67ms at 60Hz), matches max burst size
 
 class iPhoneReader:
 
@@ -18,7 +20,6 @@ class iPhoneReader:
         self.ADDRESS = address
         self.PORT = port
 
-        self.thread = None
         self.running = True
 
         self.socket = {
@@ -26,42 +27,42 @@ class iPhoneReader:
             'left': None,
         }
 
-
+        # One FIFO queue per side — recv threads push, get_pose pops one per call
+        self._queue = {
+            'right': Queue(maxsize=JITTER_QUEUE_SIZE),
+            'left':  Queue(maxsize=JITTER_QUEUE_SIZE),
+        }
 
         self.stats = {
-            side: {'total': 0, 'bad': 0, 'last_recv': None, 'max_gap': 0.0}
+            side: {'total': 0, 'bad': 0, 'last_recv': None, 'max_gap': 0.0,
+                   'burst_count': 0, 'burst_size': 0, 'max_burst': 0}
             for side in ['right', 'left']
         }
+        self._burst_window = 0.010  # packets within 10ms = burst
         self._stats_last_print = time.time()
-        self.freeze_threshold = 0.5  # seconds gap before flagging a freeze
+        self.freeze_threshold = 0.5
         self.connected = {'right': False, 'left': False}
-        self.disconnect_threshold = 2.0  # seconds without packets = disconnected
+        self.disconnect_threshold = 2.0
+        # <Start> can be dropped by the queue if immediately followed by <Track> bursts.
+        # Latch it here so _update_internal_state never misses it.
+        self._start_seen = {'right': False, 'left': False}
 
-        self.thread = threading.Thread(target=self.make_connection)
-        self.thread.start()
-
-
-    def make_connection(self):
+        self._recv_threads = []
         for side in ['right', 'left']:
             if self.PORT[side] is None:
                 continue
-
-            self.socket[side] = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.socket[side].setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.socket[side].settimeout(0.5)
-            self.socket[side].bind((self.ADDRESS, self.PORT[side]))
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.settimeout(0.5)
+            sock.bind((self.ADDRESS, self.PORT[side]))
+            self.socket[side] = sock
             print(f'Listening for {side} iPhone on UDP port {self.PORT[side]}')
+            t = threading.Thread(target=self._recv_loop, args=(side,), daemon=True)
+            t.start()
+            self._recv_threads.append(t)
 
-
-    def get_pose(self):
-        pose_dict = {
-            'right': None,
-            'left': None,
-        }
-        raw_data = ""
-        for side in ['right', 'left']:
-            if self.socket[side] is None:
-                continue
+    def _recv_loop(self, side):
+        while self.running:
             try:
                 data, _ = self.socket[side].recvfrom(BUFFER_SIZE)
             except OSError:
@@ -73,7 +74,6 @@ class iPhoneReader:
                         self.connected[side] = False
                 continue
 
-            # Freeze / gap detection + connection status
             now = time.time()
             if self.stats[side]['last_recv'] is not None:
                 gap = now - self.stats[side]['last_recv']
@@ -81,57 +81,83 @@ class iPhoneReader:
                     print(f'[FREEZE] {side}: {gap:.3f}s gap between packets')
                 if gap > self.stats[side]['max_gap']:
                     self.stats[side]['max_gap'] = gap
+                # Burst detection: consecutive packets within burst window
+                if gap < self._burst_window:
+                    self.stats[side]['burst_size'] += 1
+                else:
+                    if self.stats[side]['burst_size'] > 1:
+                        self.stats[side]['burst_count'] += 1
+                        if self.stats[side]['burst_size'] > self.stats[side]['max_burst']:
+                            self.stats[side]['max_burst'] = self.stats[side]['burst_size']
+                    self.stats[side]['burst_size'] = 1
+            else:
+                self.stats[side]['burst_size'] = 1
             if not self.connected[side]:
                 print(f'[CONNECTED] {side} iPhone connected')
                 self.connected[side] = True
             self.stats[side]['last_recv'] = now
             self.stats[side]['total'] += 1
 
-            data_strings = data.decode('utf8')
-            raw_data = data_strings
+            parsed = self._parse(data.decode('utf8'), side)
+            if parsed is not None:
+                if parsed['command'] == '<Start>':
+                    self._start_seen[side] = True
+                # Drop oldest if full — keeps queue fresh, prevents stale burst buildup
+                if self._queue[side].full():
+                    try:
+                        self._queue[side].get_nowait()
+                    except Empty:
+                        pass
+                self._queue[side].put_nowait(parsed)
 
-            if '<' in data_strings[1:]:
-                # If it has start, use the first
-                if '<Start>' in data_strings[0:]:
-                    idx = data_strings[1:].find('<')+1
-                    data_strings = data_strings[:idx]
-                    print("Start Detected:" + data_strings)
-                # Otherwise use the last
-                else:
-                    idx = data_strings[1:].rfind('<')+1
-                    data_strings = data_strings[idx:]
-            data_strings = data_strings.split(' ')
-            command = data_strings[0]
+            if time.time() - self._stats_last_print >= 5.0:
+                for s in ['right', 'left']:
+                    st = self.stats[s]
+                    if st['total'] > 0:
+                        print(f'[STATS] {s}: {st["total"]} pkts | {st["bad"]} bad | '
+                              f'max gap {st["max_gap"]:.3f}s | '
+                              f'bursts {st["burst_count"]} | max burst {st["max_burst"]}')
+                self._stats_last_print = time.time()
 
+    def _parse(self, data_strings, side):
+        raw = data_strings
+        if '<' in data_strings[1:]:
+            if '<Start>' in data_strings[0:]:
+                idx = data_strings[1:].find('<') + 1
+                data_strings = data_strings[:idx]
+                print("Start Detected:" + data_strings)
+            else:
+                idx = data_strings[1:].rfind('<') + 1
+                data_strings = data_strings[idx:]
+        parts = data_strings.split(' ')
+        command = parts[0]
+        try:
+            params = np.array([float(s) for s in parts[1:]])
+            return dict(
+                command=command,
+                pos=params[:3] if command in ['<Start>', '<Track>', '<End>'] else np.zeros(3),
+                quat=np.r_[params[4:7], params[3]] if command in ['<Start>', '<Track>', '<End>'] else np.r_[np.zeros(3), 1],
+            )
+        except ValueError:
+            self.stats[side]['bad'] += 1
+            print(f'[BAD PKT] {side}: Failed to parse: {parts}')
+        except IndexError as e:
+            self.stats[side]['bad'] += 1
+            print(f'[BAD PKT] {side}: IndexError: {e}')
+        return None
+
+    def get_pose(self):
+        """Pop one packet per side from the jitter buffer (non-blocking)."""
+        pose_dict = {'right': None, 'left': None}
+        for side in ['right', 'left']:
             try:
-                params = np.array([float(s) for s in data_strings[1:]])
-                pose_dict[side] = dict(
-                    command=command,
-                    pos=params[:3] if command in ['<Start>', '<Track>', '<End>'] else np.zeros(3),
-                    quat=np.r_[params[4:7], params[3]] if command in ['<Start>', '<Track>', '<End>'] else np.r_[np.zeros(3), 1]
-                    # x, y, z, w
-                )
-            except ValueError as e:
-                self.stats[side]['bad'] += 1
-                print(f'[BAD PKT] {side}: Failed to parse: {data_strings}')
-            except IndexError as e:
-                self.stats[side]['bad'] += 1
-                print(f'[BAD PKT] {side}: IndexError: {e}')
-        # Print stats every 5 seconds
-        if time.time() - self._stats_last_print >= 5.0:
-            for s in ['right', 'left']:
-                st = self.stats[s]
-                if st['total'] > 0:
-                    print(f'[STATS] {s}: {st["total"]} pkts | {st["bad"]} bad | max gap {st["max_gap"]:.3f}s')
-            self._stats_last_print = time.time()
-
-        return pose_dict, raw_data
-
+                pose_dict[side] = self._queue[side].get_nowait()
+            except Empty:
+                pass
+        return pose_dict, ""
 
     def stop(self):
         self.running = False
-        if self.thread is not None:
-            self.thread.join()
         for side in ['right', 'left']:
             if self.socket[side] is None:
                 continue
@@ -193,6 +219,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
     def _update_internal_state(self):
         while self.running:
+            time.sleep(1.0 / 60.0)
             try:
                 pose, _ = self.phone_reader.get_pose()
                 for side in pose:
@@ -215,6 +242,10 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         continue
 
                     self._state[side]["movement_enabled"] = command in ['<Start>', '<Track>']
+                    # Check latched flag in case <Start> was dropped from the queue
+                    if self.phone_reader._start_seen[side]:
+                        self.reset_origin[side] = True
+                        self.phone_reader._start_seen[side] = False
                     self.reset_origin[side] = self.reset_origin[side] or (command == '<Start>')
 
                     new_gripper = command == '<Gripper>'
@@ -243,7 +274,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
                 # Reset Origin On Release #
                 if self.reset_origin[side]:
-                    if np.linalg.norm(phone_state["quat"][:3]) > 0.01:
+                    if np.linalg.norm(phone_state["quat"][:3]) > 0.01 and np.linalg.norm(robot_quat) > 0.01:
                         self.robot_origin[side] = {"pos": robot_pos, "quat": robot_quat}
                         self.phone_origin[side] = {"pos": phone_state["pos"], "quat": phone_state["quat"]}
 
