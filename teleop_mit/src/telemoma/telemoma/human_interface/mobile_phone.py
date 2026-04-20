@@ -158,6 +158,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.rot_matrix = rot_matrix if rot_matrix is not None else np.eye(3)
 
         self.target_gripper = {'right': 1, 'left': 1}
+        self.rot_locked = {'right': False, 'left': False}
         self.experiment_running = False
 
         self.phone_reader = iPhoneReader(address, port)
@@ -216,6 +217,9 @@ class MobilePhonePolicy(BaseTeleopInterface):
                                 print('[EXPERIMENT] Stopped')
                         elif cmd == '<Gripper>':
                             self._state[side]["gripper_toggle"] = True
+                        elif cmd == '<LockRot>':
+                            self.rot_locked[side] = not self.rot_locked[side]
+                            print(f'[ROT LOCK] {side}: {"locked" if self.rot_locked[side] else "unlocked"}')
                         elif cmd == '<Start>':
                             self.reset_origin[side] = True
 
@@ -310,7 +314,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
             if phone_state['command'] in ['<Reset>', '<End>']:
                 self._state[side]['command'] = None
 
-        action = np.concatenate([delta_action, [self.target_gripper[side]], [int(phone_state['movement_enabled'])]])
+        action = np.concatenate([delta_action, [self.target_gripper[side]], [int(phone_state['movement_enabled'])], [int(self.rot_locked[side])]])
         return action.clip(-2, 1)
 
     def get_action(self, obs: TeleopObservation) -> TeleopAction:

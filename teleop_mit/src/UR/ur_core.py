@@ -52,6 +52,9 @@ class UR5e:
         self.connected = False
         self._reconnecting = False
 
+        self.rot_locked = False
+        self.locked_rotvec = None
+
         while not self.connected:
             try:
                 self._init_rtde()
@@ -131,6 +134,16 @@ class UR5e:
             pass
         return 1.0
 
+    def _snap_to_nearest_90(self, rotvec):
+        R = Rotation.from_rotvec(rotvec).as_matrix()
+        R_rounded = np.round(R).astype(float)
+        U, _, Vt = np.linalg.svd(R_rounded)
+        R_snap = U @ Vt
+        if np.linalg.det(R_snap) < 0:
+            U[:, -1] *= -1
+            R_snap = U @ Vt
+        return Rotation.from_matrix(R_snap).as_rotvec()
+
     def _queue_delta(self, delta_pos, delta_euler):
         dp = np.clip(delta_pos * LINEAR_SCALE, -MAX_POS_DELTA, MAX_POS_DELTA)
         de = np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
@@ -161,11 +174,17 @@ class UR5e:
             if step is not None:
                 step = step * self._joint_scale()
                 target_pos = np.array(current[:3]) + step[:3]
-                R_delta = Rotation.from_euler('xyz', step[3:])
-                R_target = R_delta * Rotation.from_rotvec(current[3:])
-                target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
+                if self.rot_locked and self.locked_rotvec is not None:
+                    target_pose = np.concatenate([target_pos, self.locked_rotvec]).tolist()
+                else:
+                    R_delta = Rotation.from_euler('xyz', step[3:])
+                    R_target = R_delta * Rotation.from_rotvec(current[3:])
+                    target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
             else:
-                target_pose = list(current)
+                if self.rot_locked and self.locked_rotvec is not None:
+                    target_pose = list(current[:3]) + self.locked_rotvec.tolist()
+                else:
+                    target_pose = list(current)
 
             ok = self.rtde_c.servoL(target_pose, SERVO_SPEED, SERVO_ACCEL,
                                     1.0 / CONTROL_FREQ, SERVO_LOOKAHEAD, SERVO_GAIN)
@@ -198,8 +217,18 @@ class UR5e:
                     self.interp_steps = 0
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.5, acceleration=0.5)
-                elif right_hand[7] == 1:
-                    self._queue_delta(right_hand[:3], right_hand[3:6])
+                else:
+                    if len(right_hand) >= 9 and right_hand[8] == 1 and not self.rot_locked:
+                        current = self.rtde_r.getActualTCPPose()
+                        self.locked_rotvec = self._snap_to_nearest_90(current[3:])
+                        self.rot_locked = True
+                        self.logger.info(f"Rotation locked: {np.round(self.locked_rotvec, 3)}")
+                    elif len(right_hand) >= 9 and right_hand[8] == 0 and self.rot_locked:
+                        self.rot_locked = False
+                        self.locked_rotvec = None
+                        self.logger.info("Rotation unlocked")
+                    if right_hand[7] == 1:
+                        self._queue_delta(right_hand[:3], right_hand[3:6])
 
         self._stream()
 

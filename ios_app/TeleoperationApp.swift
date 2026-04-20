@@ -7,6 +7,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var startTrack: Bool = false
     @Published var startTrackPrevious: Bool = false
     @Published var experimentRunning: Bool = false
+    @Published var rotLocked: Bool = false
 
     var session: ARSession = ARSession()
     private var initialPoseSent: Bool = false
@@ -296,6 +297,15 @@ struct ControlButtons: View {
                 arSessionManager.sendData("<Reset>")
             }) {
                 Text("Reset")
+            }
+            .padding()
+
+            Button(action: {
+                arSessionManager.rotLocked.toggle()
+                arSessionManager.sendData("<LockRot>")
+            }) {
+                Text(arSessionManager.rotLocked ? "Unlock Rotation" : "Lock Rotation")
+                    .foregroundColor(arSessionManager.rotLocked ? .orange : .primary)
             }
             .padding()
         }
