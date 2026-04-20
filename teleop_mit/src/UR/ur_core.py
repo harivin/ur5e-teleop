@@ -13,43 +13,40 @@ from telemoma.utils.general_utils import AttrDict
 from gripper_srv.srv import GripperService
 
 
-CONTROL_FREQ  = 60.0
+CONTROL_FREQ = 60.0
 
-SERVO_SPEED      = 0.5
-SERVO_ACCEL      = 0.5
-SERVO_LOOKAHEAD  = 0.05
-SERVO_GAIN       = 300
+SERVO_SPEED = 0.5
+SERVO_ACCEL = 0.5
+SERVO_LOOKAHEAD = 0.05
+SERVO_GAIN = 300
 
-LINEAR_SCALE     = 1.0
-ANGULAR_SCALE    = 1.0
-MAX_POS_DELTA    = 0.1    # m per packet
-MAX_ROT_DELTA    = 0.05   # rad per packet
+LINEAR_SCALE = 1.0
+ANGULAR_SCALE = 1.0
+MAX_POS_DELTA = 0.1
+MAX_ROT_DELTA = 0.05
 
-# Spread each packet's delta over N steps: eliminates discrete jumps
-INTERP_N         = 2      # 2 steps @ 60Hz (1x phone packet interval)
-COAST_N          = 6      # ~100ms of velocity continuation on packet gap
+INTERP_N = 1
+COAST_N = 6
 
 
 class UR5e:
     def __init__(self, node: Node, robot_ip: str = "192.168.0.101"):
-        self.node   = node
+        self.node = node
         self.logger = self.node.get_logger()
         self.robot_ip = robot_ip
 
-        self.arm_enabled      = True
-        self.gripper_closed   = False
-        self.steps            = 0
-        self.start_time       = None
-        self.interp_remaining = np.zeros(6)  # [dx,dy,dz,drx,dry,drz] left to apply
-        self.interp_steps     = 0
-        self.last_step        = np.zeros(6)  # last velocity for coasting
-        self.coast_steps      = 0            # remaining coast cycles
+        self.arm_enabled = True
+        self.gripper_closed = False
+        self.steps = 0
+        self.start_time = None
+        self.interp_remaining = np.zeros(6)
+        self.interp_steps = 0
+        self.last_step = np.zeros(6)
+        self.coast_steps = 0
 
-        # tracks connection state for auto reconnection after collision
         self.connected = False
         self._reconnecting = False
 
-        # Retry startup connection
         while not self.connected:
             try:
                 self._init_rtde()
@@ -66,7 +63,6 @@ class UR5e:
         self.connected = True
         self.logger.info("RTDE connected.")
 
-    # creates background thread to keep retrying reconnect without interfering with main control loop
     def _reconnect_loop(self):
         self._reconnecting = True
         try:
@@ -102,11 +98,11 @@ class UR5e:
     def eef_pose(self):
         try:
             pose = self.rtde_r.getActualTCPPose()
-            pos  = np.array(pose[:3])
+            pos = np.array(pose[:3])
             quat = Rotation.from_rotvec(pose[3:]).as_quat()
             return np.concatenate([pos, quat])
         except Exception:
-            return np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+            return np.zeros(7)
 
     @property
     def joint_positions(self):
@@ -115,19 +111,16 @@ class UR5e:
         except Exception:
             return np.zeros(6)
 
-    # ------------------------------------------------------------------
     def _queue_delta(self, delta_pos, delta_euler):
-        dp = np.clip(delta_pos   * LINEAR_SCALE,  -MAX_POS_DELTA, MAX_POS_DELTA)
+        dp = np.clip(delta_pos * LINEAR_SCALE, -MAX_POS_DELTA, MAX_POS_DELTA)
         de = np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
-        self.interp_remaining[:3] += dp
-        self.interp_remaining[3:] += de
-        self.interp_remaining[:3] = np.clip(self.interp_remaining[:3], -MAX_POS_DELTA * 2, MAX_POS_DELTA * 2)
-        self.interp_remaining[3:] = np.clip(self.interp_remaining[3:], -MAX_ROT_DELTA * 2, MAX_ROT_DELTA * 2)
+        self.interp_remaining[:3] = dp
+        self.interp_remaining[3:] = de
         self.interp_steps = INTERP_N
-        self.coast_steps  = 0
+        self.coast_steps = 0
 
     def _stream(self):
-        if not self.connected:  # skip while reconnection
+        if not self.connected:
             return
         try:
             current = self.rtde_r.getActualTCPPose()
@@ -139,17 +132,16 @@ class UR5e:
                 self.last_step = step
                 self.coast_steps = COAST_N
             elif self.coast_steps > 0:
-                # No new packets — decay last velocity to coast through gap
                 decay = self.coast_steps / COAST_N
-                step  = self.last_step * decay
+                step = self.last_step * decay
                 self.coast_steps -= 1
             else:
                 step = None
 
             if step is not None:
                 target_pos = np.array(current[:3]) + step[:3]
-                R_delta    = Rotation.from_euler('xyz', step[3:])
-                R_target   = R_delta * Rotation.from_rotvec(current[3:])
+                R_delta = Rotation.from_euler('xyz', step[3:])
+                R_target = R_delta * Rotation.from_rotvec(current[3:])
                 target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
             else:
                 target_pose = list(current)
@@ -167,13 +159,12 @@ class UR5e:
     def close_gripper(self, close=True):
         if self.gripper_client.service_is_ready():
             req = GripperService.Request()
-            req.speed    = 255
-            req.force    = 255
+            req.speed = 255
+            req.force = 255
             req.position = 255 if close else 0
             self.gripper_client.call_async(req)
             self.gripper_closed = close
 
-    # ------------------------------------------------------------------
     def step(self, action):
         if self.arm_enabled and self.connected and action is not None:
             right_hand = action.get('right', None)
@@ -182,7 +173,6 @@ class UR5e:
                 if all(x == -2 for x in right_hand[:5]):
                     self.close_gripper(not self.gripper_closed)
                 elif all(x == -1 for x in right_hand[:5]):
-                    # Reset — clear queue and move to home
                     self.interp_remaining = np.zeros(6)
                     self.interp_steps = 0
                     self.rtde_c.servoStop()
@@ -190,7 +180,6 @@ class UR5e:
                 elif right_hand[7] == 1:
                     self._queue_delta(right_hand[:3], right_hand[3:6])
 
-        # Always stream every cycle
         self._stream()
 
         self.end_time = time.time()
@@ -215,6 +204,6 @@ class UR5e:
 
     def get_observation(self):
         return AttrDict({
-            'left':  np.r_[self.eef_pose, 0],
+            'left': np.r_[self.eef_pose, 0],
             'right': np.r_[self.eef_pose, float(self.gripper_closed)]
         })

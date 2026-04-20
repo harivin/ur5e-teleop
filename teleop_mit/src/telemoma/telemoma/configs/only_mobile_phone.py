@@ -12,10 +12,10 @@ teleop_config.interface_kwargs.mobile_phone = dict(
                                  [1, 0, 0],
                                  [0, 0, 1]]),
     # Maps phone-local euler axes to robot euler axes.
-    # Derived from position mapping: robot_X=-phone_Y, robot_Y=phone_X, robot_Z=phone_Z.
-    # Row i = how phone euler angles contribute to robot euler[i].
+    # Derived from position mapping: robot X is negative phone Y, robot Y is phone X, robot Z is phone Z.
+    # Row i defines how phone euler angles contribute to robot euler[i].
     # Flip signs if an axis is still inverted after testing.
-    rot_matrix=np.array([[ 0, -1,  0],   # robot roll  = -phone long-axis roll
-                          [ 1,  0,  0],   # robot pitch = phone tilt fwd/back
-                          [ 0,  0,  1]]), # robot yaw   = phone yaw
+    rot_matrix=np.array([[ 0, -1,  0],   # robot roll is negative phone long axis roll
+                          [ 1,  0,  0],   # robot pitch is phone tilt forward and back
+                          [ 0,  0,  1]]), # robot yaw is phone yaw
 )

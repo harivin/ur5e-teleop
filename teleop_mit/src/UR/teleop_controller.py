@@ -89,8 +89,6 @@ class TelemomaController:
         self.thread = None
         self.running = False
 
-
-
     def start(self):
         self.running = True
         self.node.get_logger().info("Teleoperation starting")
@@ -141,6 +139,7 @@ class TelemomaController:
             except KeyboardInterrupt:
                 self.shutdown_helper()
                 break
+
     def stop(self):
         print("Exit Detected")
         self.running = False
@@ -150,7 +149,7 @@ class TelemomaController:
         if self.teleop is not None:
             self.teleop.stop()
         if self.thread is not None:
-            self.thread.join()  # Wait for the thread to finish
+            self.thread.join()
         self.node.get_logger().info("Exit Cleanly")
         self.node.destroy_node()
 
@@ -163,5 +162,4 @@ def main():
     controller.start()
 
 if __name__ == "__main__":
-
     main()
