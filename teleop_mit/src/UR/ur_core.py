@@ -5,7 +5,7 @@ import numpy as np
 
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 import rtde_control
 import rtde_receive
@@ -14,22 +14,16 @@ from telemoma.utils.general_utils import AttrDict
 from gripper_srv.srv import GripperService
 
 
-CONTROL_FREQ = 60.0
+CONTROL_FREQ = 125.0
 
 SERVO_SPEED = 0.5
 SERVO_ACCEL = 0.5
-SERVO_LOOKAHEAD = 0.05
+SERVO_LOOKAHEAD = 0.1
 SERVO_GAIN = 300
 
-LINEAR_SCALE = 1.0
-ANGULAR_SCALE = 1.0
-MAX_POS_DELTA = 0.1
-MAX_ROT_DELTA = 0.05
+MAX_POS_SPEED = 0.5           # m/s
+MAX_ROT_SPEED = 1.0           # rad/s
 
-INTERP_N = 1
-COAST_N = 6
-
-# UR5e joint limits and soft margin (radians)
 JOINT_LIMITS = np.array([6.28, 6.28, 3.14, 6.28, 6.28, 6.28])
 JOINT_SOFT_MARGIN = 0.3
 
@@ -44,10 +38,6 @@ class UR5e:
         self.gripper_closed = False
         self.steps = 0
         self.start_time = None
-        self.interp_remaining = np.zeros(6)
-        self.interp_steps = 0
-        self.last_step = np.zeros(6)
-        self.coast_steps = 0
 
         self.connected = False
         self._reconnecting = False
@@ -55,6 +45,9 @@ class UR5e:
         self.rot_locked = False
         self.locked_rotvec = None
         self.locked_yaw = 0.0
+
+        self.target_pose = None
+        self.has_target = False
 
         while not self.connected:
             try:
@@ -89,13 +82,8 @@ class UR5e:
         while not self.connected:
             try:
                 self._init_rtde()
-                self.interp_remaining = np.zeros(6)
-                self.interp_steps = 0
-                self.coast_steps = 0
-                self.interp_remaining = np.zeros(6)
-                self.interp_steps = 0
-                self.last_step = np.zeros(6)
-                self.coast_steps = 0
+                self.target_pose = None
+                self.has_target = False
                 time.sleep(1.0)
             except Exception as e:
                 self.logger.warn(f"Reconnect failed, retrying in 2s: {e}")
@@ -150,52 +138,50 @@ class UR5e:
             R_snap = U @ Vt
         return Rotation.from_matrix(R_snap).as_rotvec()
 
-    def _queue_delta(self, delta_pos, delta_euler):
-        dp = np.clip(delta_pos * LINEAR_SCALE, -MAX_POS_DELTA, MAX_POS_DELTA)
-        de = np.zeros(3) if self.rot_locked else np.clip(delta_euler * ANGULAR_SCALE, -MAX_ROT_DELTA, MAX_ROT_DELTA)
-        self.interp_remaining[:3] = dp
-        self.interp_remaining[3:] = de
-        self.interp_steps = INTERP_N
-        self.coast_steps = 0
+    def _set_target(self, target_pos, target_rotvec):
+        if self.rot_locked and self.locked_rotvec is not None:
+            target_rotvec = self.locked_rotvec
+        self.target_pose = np.concatenate([target_pos, target_rotvec])
+        self.has_target = True
 
     def _stream(self):
         if not self.connected:
             return
         try:
-            current = self.rtde_r.getActualTCPPose()
+            current = np.array(self.rtde_r.getActualTCPPose())
+            dt = 1.0 / CONTROL_FREQ
 
-            if self.interp_steps > 0:
-                step = self.interp_remaining / self.interp_steps
-                self.interp_remaining -= step
-                self.interp_steps -= 1
-                self.last_step = step
-                self.coast_steps = COAST_N
-            elif self.coast_steps > 0:
-                decay = self.coast_steps / COAST_N
-                step = self.last_step * decay
-                self.coast_steps -= 1
+            if not self.has_target or self.target_pose is None:
+                command_pose = current
             else:
-                step = None
+                target = self.target_pose
+                jscale = self._joint_scale()
 
-            if self.rot_locked and self.locked_rotvec is not None:
-                locked_rot = self.locked_rotvec
-                if step is not None:
-                    step = step * self._joint_scale()
-                    target_pos = np.array(current[:3]) + step[:3]
+                pos_diff = target[:3] - current[:3]
+                pos_dist = np.linalg.norm(pos_diff)
+                max_pos_step = MAX_POS_SPEED * jscale * dt
+                if pos_dist > max_pos_step and pos_dist > 1e-6:
+                    interp_pos = current[:3] + pos_diff * (max_pos_step / pos_dist)
                 else:
-                    target_pos = np.array(current[:3])
-                target_pose = np.concatenate([target_pos, locked_rot]).tolist()
-            elif step is not None:
-                step = step * self._joint_scale()
-                target_pos = np.array(current[:3]) + step[:3]
-                R_delta = Rotation.from_euler('xyz', step[3:])
-                R_target = R_delta * Rotation.from_rotvec(current[3:])
-                target_pose = np.concatenate([target_pos, R_target.as_rotvec()]).tolist()
-            else:
-                target_pose = list(current)
+                    interp_pos = target[:3]
 
-            ok = self.rtde_c.servoL(target_pose, SERVO_SPEED, SERVO_ACCEL,
-                                    1.0 / CONTROL_FREQ, SERVO_LOOKAHEAD, SERVO_GAIN)
+                R_current = Rotation.from_rotvec(current[3:])
+                R_target = Rotation.from_rotvec(target[3:])
+                R_diff = R_target * R_current.inv()
+                rot_angle = R_diff.magnitude()
+                max_rot_step = MAX_ROT_SPEED * jscale * dt
+                if rot_angle > max_rot_step and rot_angle > 1e-6:
+                    frac = max_rot_step / rot_angle
+                    slerp = Slerp([0, 1], Rotation.concatenate([R_current, R_target]))
+                    R_interp = slerp(frac)
+                else:
+                    R_interp = R_target
+                interp_rot = R_interp.as_rotvec()
+
+                command_pose = np.concatenate([interp_pos, interp_rot])
+
+            ok = self.rtde_c.servoL(command_pose.tolist(), SERVO_SPEED, SERVO_ACCEL,
+                                    dt, SERVO_LOOKAHEAD, SERVO_GAIN)
             if not ok:
                 raise RuntimeError("servoL failed")
         except Exception as e:
@@ -221,8 +207,8 @@ class UR5e:
                 if all(x == -2 for x in right_hand[:5]):
                     self.close_gripper(not self.gripper_closed)
                 elif all(x == -1 for x in right_hand[:5]):
-                    self.interp_remaining = np.zeros(6)
-                    self.interp_steps = 0
+                    self.target_pose = None
+                    self.has_target = False
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
                 else:
@@ -238,7 +224,7 @@ class UR5e:
                         self.locked_yaw = 0.0
                         self.logger.info("Rotation unlocked")
                     if right_hand[7] == 1:
-                        self._queue_delta(right_hand[:3], right_hand[3:6])
+                        self._set_target(right_hand[:3], right_hand[3:6])
 
         self._stream()
 

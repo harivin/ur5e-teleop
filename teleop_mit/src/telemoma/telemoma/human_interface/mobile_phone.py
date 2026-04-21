@@ -1,3 +1,4 @@
+import re
 import socket
 import numpy as np
 
@@ -9,6 +10,8 @@ from scipy.spatial.transform import Rotation
 from telemoma.human_interface.teleop_core import BaseTeleopInterface, TeleopAction, TeleopObservation
 from telemoma.utils.general_utils import run_threaded_command
 
+_SEQ_RE = re.compile(r'^<seq:\d+>\s*')
+_BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
 
 BUFFER_SIZE = 4096
 
@@ -25,7 +28,6 @@ class iPhoneReader:
             'left': None,
         }
 
-        # Thread-safe queue: recv thread appends (timestamp, parsed) and get_pose drains
         self._queue = {'right': [], 'left': []}
         self._lock = threading.Lock()
 
@@ -106,6 +108,9 @@ class iPhoneReader:
                 self._stats_last_print = time.time()
 
     def _parse(self, data_strings, side):
+        # Strip <seq:N> prefix and any [trackingState] tokens
+        data_strings = _SEQ_RE.sub('', data_strings)
+        data_strings = _BRACKET_RE.sub('', data_strings).strip()
         if '<' in data_strings[1:]:
             if '<Start>' in data_strings[0:]:
                 idx = data_strings[1:].find('<') + 1
@@ -176,8 +181,8 @@ class MobilePhonePolicy(BaseTeleopInterface):
             side: {
                 "pos": None,
                 "quat": None,
-                "vel": None, # estimated phone velocity in ARKit world frame, m/s
-                "last_packet_time": None, # timestamp of last processed packet
+                "vel": None,
+                "last_packet_time": None,
                 "movement_enabled": False,
                 "controller_on": True,
                 "prev_gripper": False,
@@ -198,13 +203,12 @@ class MobilePhonePolicy(BaseTeleopInterface):
             try:
                 packets_by_side, _ = self.phone_reader.get_pose()
                 for side in ['right', 'left']:
-                    pkts = packets_by_side[side]  # list of (timestamp, parsed_dict)
+                    pkts = packets_by_side[side]
                     if not pkts:
                         continue
 
                     self._state[side]["controller_on"] = True
 
-                    # Scan all packets for one-shot events
                     for _, pkt in pkts:
                         cmd = pkt['command']
                         if cmd == '<ExpStart>':
@@ -223,7 +227,6 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         elif cmd == '<Start>':
                             self.reset_origin[side] = True
 
-                    # Use last packet for position/quat/command state
                     last_t, last_pkt = pkts[-1]
                     command = last_pkt['command']
                     pos = last_pkt['pos']
@@ -232,7 +235,6 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     if command in ['<ExpStart>', '<ExpStop>']:
                         continue
 
-                    # Inter-burst velocity estimation: position delta over elapsed time
                     prev_pos = self._state[side]['pos']
                     prev_t = self._state[side]['last_packet_time']
                     if (command == '<Track>'
@@ -241,7 +243,6 @@ class MobilePhonePolicy(BaseTeleopInterface):
                             and last_t - prev_t > 0.005):
                         self._state[side]['vel'] = (pos - prev_pos) / (last_t - prev_t)
 
-                    # Clear velocity on stop events
                     if command in ['<Start>', '<End>', '<Reset>']:
                         self._state[side]['vel'] = None
 
@@ -261,7 +262,8 @@ class MobilePhonePolicy(BaseTeleopInterface):
         phone_state = copy.deepcopy(self._state[side])
         self._state[side]["gripper_toggle"] = False
 
-        delta_action = np.zeros(6)
+        null_action = np.zeros(6)
+
         if self._state[side]['command'] is not None:
             if phone_state['movement_enabled']:
                 robot_pos = np.array(robot_obs["cartesian_position"][:3])
@@ -276,7 +278,6 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 if self.robot_origin[side] is None or self.phone_origin[side] is None:
                     return None
 
-                # predict current phone position from last known pose and velocity
                 now = time.time()
                 last_t = phone_state['last_packet_time']
                 vel = phone_state['vel']
@@ -290,37 +291,41 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 R_p0 = Rotation.from_quat(self.phone_origin[side]["quat"])
                 R_p = Rotation.from_quat(phone_state["quat"])
                 R_r0 = Rotation.from_quat(self.robot_origin[side]["quat"])
-                R_r = Rotation.from_quat(robot_quat)
 
                 delta_world = predicted_pos - self.phone_origin[side]["pos"]
                 delta_local = R_p0.inv().apply(delta_world)
                 target_pos_offset = self.coordinate_change @ delta_local * self.position_gain
-                robot_pos_offset = robot_pos - self.robot_origin[side]["pos"]
-                pos_action = target_pos_offset - robot_pos_offset
+                target_pos = self.robot_origin[side]["pos"] + target_pos_offset
 
                 phone_euler = self.rot_matrix @ (R_p0.inv() * R_p).as_euler('xyz')
-                R_desired = Rotation.from_euler('xyz', phone_euler) * R_r0
-                euler_action = (R_desired * R_r.inv()).as_euler('xyz')
-                if np.linalg.norm(pos_action) < 0.002:
-                    pos_action = np.zeros(3)
-                delta_action = np.concatenate((pos_action, euler_action))
+                R_target = Rotation.from_euler('xyz', phone_euler) * R_r0
+                target_rotvec = R_target.as_rotvec()
+
+                return np.concatenate([
+                    target_pos,
+                    target_rotvec,
+                    [self.target_gripper[side]],
+                    [1],
+                    [int(self.rot_locked[side])]
+                ])
 
             elif phone_state['command'] == '<Reset>':
-                delta_action = np.full(6, -1)
                 self.robot_origin[side] = None
                 self.phone_origin[side] = None
                 self._state[side]['vel'] = None
+                self._state[side]['command'] = None
+                return np.concatenate([np.full(6, -1), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
             if phone_state["gripper_toggle"]:
                 self.target_gripper[side] = 1 - int(robot_obs["gripper_position"] > 0.5)
-                delta_action = np.full(6, -2)
+                if phone_state['command'] in ['<Reset>', '<End>']:
+                    self._state[side]['command'] = None
+                return np.concatenate([np.full(6, -2), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
-            # Only clear one-shot commands; keep <Track> alive for continuous pose estimation
             if phone_state['command'] in ['<Reset>', '<End>']:
                 self._state[side]['command'] = None
 
-        action = np.concatenate([delta_action, [self.target_gripper[side]], [int(phone_state['movement_enabled'])], [int(self.rot_locked[side])]])
-        return action.clip(-2, 1)
+        return np.concatenate([null_action, [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
     def get_action(self, obs: TeleopObservation) -> TeleopAction:
         action = self.get_default_action()
