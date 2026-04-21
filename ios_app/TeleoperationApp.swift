@@ -9,6 +9,11 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var experimentRunning: Bool = false
     @Published var rotLocked: Bool = false
 
+    private var seqNum: Int = 0
+    private var lastFrameTime: Double = 0
+    private var droppedFrames: Int = 0
+    private var totalFrames: Int = 0
+
     var session: ARSession = ARSession()
     private var initialPoseSent: Bool = false
     private var connection: NWConnection?
@@ -60,6 +65,33 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        let now = Date().timeIntervalSince1970
+        totalFrames += 1
+
+        let gap = lastFrameTime > 0 ? now - lastFrameTime : 0
+        if gap > 0.05 && lastFrameTime > 0 {
+            print("[DIAG] Frame gap: \(String(format: "%.3f", gap))s — totalFrames=\(totalFrames) dropped=\(droppedFrames)")
+        }
+        lastFrameTime = now
+
+        let trackingState: String
+        switch frame.camera.trackingState {
+        case .normal:
+            trackingState = "normal"
+        case .limited(let reason):
+            switch reason {
+            case .initializing: trackingState = "limited:initializing"
+            case .relocalizing: trackingState = "limited:relocalizing"
+            case .excessiveMotion: trackingState = "limited:excessiveMotion"
+            case .insufficientFeatures: trackingState = "limited:insufficientFeatures"
+            @unknown default: trackingState = "limited:unknown"
+            }
+        case .notAvailable:
+            trackingState = "notAvailable"
+        @unknown default:
+            trackingState = "unknown"
+        }
+
         guard startTrack || startTrackPrevious else { return }
 
         let camera = frame.camera
@@ -76,12 +108,17 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             command = "<Track>"
         }
 
+        seqNum += 1
         let poseData = "\(command) \(translation.x) \(translation.y) \(translation.z) \(rotation.vector.w) \(rotation.vector.x) \(rotation.vector.y) \(rotation.vector.z)"
         message = poseData
-        print(poseData)
 
-        if isTrackingAccurate(frame) || command == "<End>" {
-            sendData(poseData)
+        let accurate = isTrackingAccurate(frame)
+        if accurate || command == "<End>" {
+            let packet = "<seq:\(seqNum)> [\(trackingState)] \(poseData)"
+            sendData(packet)
+        } else {
+            droppedFrames += 1
+            print("[DIAG] Dropped (tracking=\(trackingState)) seq=\(seqNum)")
         }
 
         if !initialPoseSent {
