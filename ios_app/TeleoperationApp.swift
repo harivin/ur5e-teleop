@@ -42,7 +42,9 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         connection?.cancel()
         let host = NWEndpoint.Host(robotIP)
         let port = NWEndpoint.Port(rawValue: 6789)!
-        connection = NWConnection(host: host, port: port, using: .udp)
+        let params = NWParameters.udp
+        params.serviceClass = .interactiveVideo
+        connection = NWConnection(host: host, port: port, using: params)
         connection?.start(queue: .global())
         print("UDP connection started to \(robotIP):6789")
     }
