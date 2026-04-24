@@ -3,7 +3,6 @@ import socket
 import numpy as np
 
 import time
-import copy
 import threading
 from typing import Dict
 from scipy.spatial.transform import Rotation
@@ -29,6 +28,7 @@ class iPhoneReader:
         }
 
         self._queue = {'right': [], 'left': []}
+        self.latest_pose = {'right': None, 'left': None}
         self._lock = threading.Lock()
 
         self.stats = {
@@ -97,6 +97,8 @@ class iPhoneReader:
             if parsed is not None:
                 with self._lock:
                     self._queue[side].append((now, parsed))
+                    if parsed['command'] in ['<Start>', '<Track>', '<End>']:
+                        self.latest_pose[side] = (now, parsed['pos'].copy(), parsed['quat'].copy())
 
             if time.time() - self._stats_last_print >= 5.0:
                 for s in ['right', 'left']:
@@ -158,13 +160,14 @@ class MobilePhonePolicy(BaseTeleopInterface):
                  coordinate_change: np.ndarray = None, rot_matrix: np.ndarray = None) -> None:
 
         self.running = True
-        self.position_gain = 0.5
+        self.position_gain = 0.7
         self.coordinate_change = coordinate_change if coordinate_change is not None else np.eye(3)
         self.rot_matrix = rot_matrix if rot_matrix is not None else np.eye(3)
 
         self.target_gripper = {'right': 1, 'left': 1}
         self.rot_locked = {'right': False, 'left': False}
         self.experiment_running = False
+        self._state_lock = threading.Lock()
 
         self.phone_reader = iPhoneReader(address, port)
         self.reset_state()
@@ -199,7 +202,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
     def _update_internal_state(self):
         while self.running:
-            time.sleep(1.0 / 60.0)
+            time.sleep(0.002)
             try:
                 packets_by_side, _ = self.phone_reader.get_pose()
                 for side in ['right', 'left']:
@@ -207,7 +210,8 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     if not pkts:
                         continue
 
-                    self._state[side]["controller_on"] = True
+                    with self._state_lock:
+                        self._state[side]["controller_on"] = True
 
                     for _, pkt in pkts:
                         cmd = pkt['command']
@@ -220,7 +224,8 @@ class MobilePhonePolicy(BaseTeleopInterface):
                                 self.experiment_running = False
                                 print('[EXPERIMENT] Stopped')
                         elif cmd == '<Gripper>':
-                            self._state[side]["gripper_toggle"] = True
+                            with self._state_lock:
+                                self._state[side]["gripper_toggle"] = True
                         elif cmd == '<LockRot>':
                             self.rot_locked[side] = not self.rot_locked[side]
                             print(f'[ROT LOCK] {side}: {"locked" if self.rot_locked[side] else "unlocked"}')
@@ -235,23 +240,28 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     if command in ['<ExpStart>', '<ExpStop>']:
                         continue
 
-                    prev_pos = self._state[side]['pos']
-                    prev_t = self._state[side]['last_packet_time']
+                    with self._state_lock:
+                        prev_pos = self._state[side]['pos']
+                        prev_t = self._state[side]['last_packet_time']
                     if (command == '<Track>'
                             and prev_pos is not None
                             and prev_t is not None
                             and last_t - prev_t > 0.005):
-                        self._state[side]['vel'] = (pos - prev_pos) / (last_t - prev_t)
+                        vel = (pos - prev_pos) / (last_t - prev_t)
+                    else:
+                        vel = None
 
                     if command in ['<Start>', '<End>', '<Reset>']:
-                        self._state[side]['vel'] = None
+                        vel = None
 
-                    self._state[side]['last_packet_time'] = last_t
-                    self._state[side]["movement_enabled"] = command in ['<Start>', '<Track>']
-                    self._state[side]['command'] = command
-                    if command in ['<Start>', '<Track>', '<End>']:
-                        self._state[side]['pos'] = pos
-                        self._state[side]['quat'] = quat
+                    with self._state_lock:
+                        self._state[side]['vel'] = vel
+                        self._state[side]['last_packet_time'] = last_t
+                        self._state[side]["movement_enabled"] = command in ['<Start>', '<Track>']
+                        self._state[side]['command'] = command
+                        if command in ['<Start>', '<Track>', '<End>']:
+                            self._state[side]['pos'] = pos
+                            self._state[side]['quat'] = quat
 
             except ValueError as e:
                 print(e)
@@ -259,37 +269,40 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 print(e)
 
     def _calculate_action(self, robot_obs: Dict[str, np.ndarray], side: str) -> np.ndarray:
-        phone_state = copy.deepcopy(self._state[side])
-        self._state[side]["gripper_toggle"] = False
+        with self._state_lock:
+            gripper_toggle = self._state[side]["gripper_toggle"]
+            movement_enabled = self._state[side]["movement_enabled"]
+            command = self._state[side]["command"]
+            self._state[side]["gripper_toggle"] = False
+        with self.phone_reader._lock:
+            latest = self.phone_reader.latest_pose[side]
 
         null_action = np.zeros(6)
 
-        if self._state[side]['command'] is not None:
-            if phone_state['movement_enabled']:
+        if command is not None:
+            if movement_enabled:
+                if latest is None:
+                    return None
+                pose_t, pos, quat = latest
+                if time.time() - pose_t > 0.3:
+                    return None
+
                 robot_pos = np.array(robot_obs["cartesian_position"][:3])
                 robot_quat = robot_obs["cartesian_position"][3:]
 
                 if self.reset_origin[side]:
-                    if np.linalg.norm(phone_state["quat"][:3]) > 0.01 and np.linalg.norm(robot_quat) > 0.01:
+                    if np.linalg.norm(quat[:3]) > 0.01 and np.linalg.norm(robot_quat) > 0.01:
                         self.robot_origin[side] = {"pos": robot_pos, "quat": robot_quat}
-                        self.phone_origin[side] = {"pos": phone_state["pos"], "quat": phone_state["quat"]}
+                        self.phone_origin[side] = {"pos": pos, "quat": quat}
                         self.reset_origin[side] = False
 
                 if self.robot_origin[side] is None or self.phone_origin[side] is None:
                     return None
 
-                now = time.time()
-                last_t = phone_state['last_packet_time']
-                vel = phone_state['vel']
-                if last_t is not None and vel is not None:
-                    dt = now - last_t
-                    decay = np.exp(-5.0 * max(0.0, dt - 0.2))
-                    predicted_pos = phone_state['pos'] + vel * dt * decay
-                else:
-                    predicted_pos = phone_state['pos']
+                predicted_pos = pos
 
                 R_p0 = Rotation.from_quat(self.phone_origin[side]["quat"])
-                R_p = Rotation.from_quat(phone_state["quat"])
+                R_p = Rotation.from_quat(quat)
                 R_r0 = Rotation.from_quat(self.robot_origin[side]["quat"])
 
                 delta_world = predicted_pos - self.phone_origin[side]["pos"]
@@ -309,21 +322,24 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     [int(self.rot_locked[side])]
                 ])
 
-            elif phone_state['command'] == '<Reset>':
+            elif command == '<Reset>':
                 self.robot_origin[side] = None
                 self.phone_origin[side] = None
-                self._state[side]['vel'] = None
-                self._state[side]['command'] = None
+                with self._state_lock:
+                    self._state[side]['vel'] = None
+                    self._state[side]['command'] = None
                 return np.concatenate([np.full(6, -1), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
-            if phone_state["gripper_toggle"]:
+            if gripper_toggle:
                 self.target_gripper[side] = 1 - int(robot_obs["gripper_position"] > 0.5)
-                if phone_state['command'] in ['<Reset>', '<End>']:
-                    self._state[side]['command'] = None
+                if command in ['<Reset>', '<End>']:
+                    with self._state_lock:
+                        self._state[side]['command'] = None
                 return np.concatenate([np.full(6, -2), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
-            if phone_state['command'] in ['<Reset>', '<End>']:
-                self._state[side]['command'] = None
+            if command in ['<Reset>', '<End>']:
+                with self._state_lock:
+                    self._state[side]['command'] = None
 
         return np.concatenate([null_action, [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 

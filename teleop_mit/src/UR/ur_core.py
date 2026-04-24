@@ -21,8 +21,8 @@ SERVO_ACCEL = 0.5
 SERVO_LOOKAHEAD = 0.1
 SERVO_GAIN = 300
 
-MAX_POS_SPEED = 0.5           # m/s
-MAX_ROT_SPEED = 1.0           # rad/s
+MAX_POS_SPEED = 1.0           # m/s
+MAX_ROT_SPEED = 2.0           # rad/s
 
 JOINT_LIMITS = np.array([6.28, 6.28, 3.14, 6.28, 6.28, 6.28])
 JOINT_SOFT_MARGIN = 0.3
@@ -148,37 +148,12 @@ class UR5e:
         if not self.connected:
             return
         try:
-            current = np.array(self.rtde_r.getActualTCPPose())
             dt = 1.0 / CONTROL_FREQ
 
             if not self.has_target or self.target_pose is None:
-                command_pose = current
+                command_pose = np.array(self.rtde_r.getActualTCPPose())
             else:
-                target = self.target_pose
-                jscale = self._joint_scale()
-
-                pos_diff = target[:3] - current[:3]
-                pos_dist = np.linalg.norm(pos_diff)
-                max_pos_step = MAX_POS_SPEED * jscale * dt
-                if pos_dist > max_pos_step and pos_dist > 1e-6:
-                    interp_pos = current[:3] + pos_diff * (max_pos_step / pos_dist)
-                else:
-                    interp_pos = target[:3]
-
-                R_current = Rotation.from_rotvec(current[3:])
-                R_target = Rotation.from_rotvec(target[3:])
-                R_diff = R_target * R_current.inv()
-                rot_angle = R_diff.magnitude()
-                max_rot_step = MAX_ROT_SPEED * jscale * dt
-                if rot_angle > max_rot_step and rot_angle > 1e-6:
-                    frac = max_rot_step / rot_angle
-                    slerp = Slerp([0, 1], Rotation.concatenate([R_current, R_target]))
-                    R_interp = slerp(frac)
-                else:
-                    R_interp = R_target
-                interp_rot = R_interp.as_rotvec()
-
-                command_pose = np.concatenate([interp_pos, interp_rot])
+                command_pose = self.target_pose
 
             ok = self.rtde_c.servoL(command_pose.tolist(), SERVO_SPEED, SERVO_ACCEL,
                                     dt, SERVO_LOOKAHEAD, SERVO_GAIN)
@@ -230,7 +205,10 @@ class UR5e:
 
         self.end_time = time.time()
         if self.start_time is not None:
-            sleep_time = (1.0 / CONTROL_FREQ) - (self.end_time - self.start_time)
+            actual_dt = self.end_time - self.start_time
+            if actual_dt > (1.0 / CONTROL_FREQ):
+                self.logger.debug(f"Control loop missed deadline: {actual_dt:.4f}s")
+            sleep_time = (1.0 / CONTROL_FREQ) - actual_dt
             if sleep_time > 0:
                 time.sleep(sleep_time)
         self.start_time = time.time()

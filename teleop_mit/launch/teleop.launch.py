@@ -25,7 +25,9 @@ def generate_launch_description():
         name='teleop_mit',
         parameters=[{'robot_ip': robot_ip}],
         output='screen',
-        additional_env={'PYTHONUNBUFFERED': '1'}
+        additional_env={'PYTHONUNBUFFERED': '1'},
+        respawn=True,
+        respawn_delay=3.0
     )
 
     return LaunchDescription([robot_ip_arg, gripper, teleop])
