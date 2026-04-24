@@ -1,9 +1,10 @@
 import SwiftUI
 import ARKit
-import Network
+import Darwin
 
 class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
-    @Published var message: String = "<Start> Initializing...!"
+    var message: String = "<Start> Initializing...!"
+
     @Published var startTrack: Bool = false
     @Published var startTrackPrevious: Bool = false
     @Published var experimentRunning: Bool = false
@@ -16,9 +17,10 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     var session: ARSession = ARSession()
     private var initialPoseSent: Bool = false
-    private var connection: NWConnection?
 
-    static let defaultIP = "10.29.144.90"
+    private var udpSocket: Int32 = -1
+
+    static let defaultIP = "192.0.0.2"
     static let ipKey = "robot_ip"
 
     var robotIP: String {
@@ -33,25 +35,51 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         initializeSocket()
     }
 
+    deinit {
+        if udpSocket >= 0 { Darwin.close(udpSocket) }
+    }
+
     func setupARSession() {
         let configuration = ARWorldTrackingConfiguration()
         session.run(configuration)
     }
 
     func initializeSocket() {
-        connection?.cancel()
-        let host = NWEndpoint.Host(robotIP)
-        let port = NWEndpoint.Port(rawValue: 6789)!
-        let params = NWParameters.udp
-        params.serviceClass = .interactiveVideo
-        connection = NWConnection(host: host, port: port, using: params)
-        connection?.start(queue: .global())
-        print("UDP connection started to \(robotIP):6789")
+        if udpSocket >= 0 { Darwin.close(udpSocket) }
+
+        udpSocket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard udpSocket >= 0 else {
+            print("[UDP] Failed to create socket: \(errno)")
+            return
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(6789).bigEndian
+        addr.sin_addr.s_addr = inet_addr(robotIP)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+
+        let result = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(udpSocket, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+
+        if result != 0 {
+            print("[UDP] connect() failed: \(errno)")
+        } else {
+            print("[UDP] POSIX socket connected to \(robotIP):6789")
+        }
     }
 
     func sendData(_ data: String) {
-        guard let payload = data.data(using: .utf8) else { return }
-        connection?.send(content: payload, completion: .idempotent)
+        guard udpSocket >= 0, let payload = data.data(using: .utf8) else { return }
+        payload.withUnsafeBytes { ptr in
+            let bytesSent = Darwin.send(udpSocket, ptr.baseAddress!, ptr.count, 0)
+            if bytesSent < 0 {
+                print("[UDP ERROR] Darwin.send failed! Errno: \(errno)")
+            }
+        }
     }
 
     func startExperiment() {
@@ -112,7 +140,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
         seqNum += 1
         let poseData = "\(command) \(translation.x) \(translation.y) \(translation.z) \(rotation.vector.w) \(rotation.vector.x) \(rotation.vector.y) \(rotation.vector.z)"
-        message = poseData
+        //message = poseData
 
         let accurate = isTrackingAccurate(frame)
         if accurate || command == "<End>" {
@@ -158,6 +186,17 @@ struct SettingsSheet: View {
                 }
                 Section {
                     Text("Current: \(arSessionManager.robotIP)")
+                        .foregroundColor(.secondary)
+                }
+                Section(header: Text("Permissions")) {
+                    Button("Request Local Network Permission") {
+                        guard let url = URL(string: "http://\(arSessionManager.robotIP)") else { return }
+                        let config = URLSessionConfiguration.default
+                        config.timeoutIntervalForRequest = 1.0
+                        URLSession(configuration: config).dataTask(with: URLRequest(url: url)).resume()
+                    }
+                    Text("Tap once on a fresh device to allow local network access.")
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
             }
