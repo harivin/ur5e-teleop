@@ -5,7 +5,7 @@ import numpy as np
 
 from rclpy.node import Node
 from geometry_msgs.msg import PoseStamped
-from scipy.spatial.transform import Rotation, Slerp
+from scipy.spatial.transform import Rotation
 
 import rtde_control
 import rtde_receive
@@ -48,6 +48,7 @@ class UR5e:
 
         self.target_pose = None
         self.has_target = False
+
 
         while not self.connected:
             try:

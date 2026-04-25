@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 from telemoma.human_interface.teleop_core import BaseTeleopInterface, TeleopAction, TeleopObservation
 from telemoma.utils.general_utils import run_threaded_command
 
-_SEQ_RE = re.compile(r'^<seq:\d+>\s*')
+_SEQ_RE = re.compile(r'^<seq:(\d+)>\s*')
 _BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
 
 BUFFER_SIZE = 4096
@@ -29,6 +29,7 @@ class iPhoneReader:
 
         self._queue = {'right': [], 'left': []}
         self.latest_pose = {'right': None, 'left': None}
+        self._highest_seq = {'right': -1, 'left': -1}
         self._lock = threading.Lock()
 
         self.stats = {
@@ -93,7 +94,19 @@ class iPhoneReader:
             self.stats[side]['last_recv'] = now
             self.stats[side]['total'] += 1
 
-            parsed = self._parse(data.decode('utf8'), side)
+            text = data.decode('utf8')
+            m = _SEQ_RE.match(text)
+            if m:
+                seq = int(m.group(1))
+                if '<Start>' in text:
+                    self._highest_seq[side] = seq
+                elif seq < self._highest_seq[side]:
+                    self.stats[side]['bad'] += 1
+                    continue
+                else:
+                    self._highest_seq[side] = seq
+
+            parsed = self._parse(text, side)
             if parsed is not None:
                 with self._lock:
                     self._queue[side].append((now, parsed))
