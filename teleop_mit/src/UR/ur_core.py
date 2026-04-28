@@ -26,6 +26,7 @@ MAX_ROT_SPEED = 2.0           # rad/s
 
 JOINT_LIMITS = np.array([6.28, 6.28, 3.14, 6.28, 6.28, 6.28])
 JOINT_SOFT_MARGIN = 0.3
+STALE_TARGET_TIMEOUT_SEC = 0.5
 
 
 class UR5e:
@@ -48,6 +49,8 @@ class UR5e:
 
         self.target_pose = None
         self.has_target = False
+        self.last_target_time = None
+        self._stale_target_logged = False
 
 
         while not self.connected:
@@ -85,6 +88,8 @@ class UR5e:
                 self._init_rtde()
                 self.target_pose = None
                 self.has_target = False
+                self.last_target_time = None
+                self._stale_target_logged = False
                 time.sleep(1.0)
             except Exception as e:
                 self.logger.warn(f"Reconnect failed, retrying in 2s: {e}")
@@ -144,12 +149,26 @@ class UR5e:
             target_rotvec = self.locked_rotvec
         self.target_pose = np.concatenate([target_pos, target_rotvec])
         self.has_target = True
+        self.last_target_time = time.time()
+        self._stale_target_logged = False
 
     def _stream(self):
         if not self.connected:
             return
         try:
             dt = 1.0 / CONTROL_FREQ
+
+            if self.has_target and self.last_target_time is not None:
+                age = time.time() - self.last_target_time
+                if age > STALE_TARGET_TIMEOUT_SEC:
+                    self.target_pose = None
+                    self.has_target = False
+                    self.last_target_time = None
+                    if not self._stale_target_logged:
+                        self.logger.warn(
+                            f"Target stale for {age:.3f}s; holding current TCP pose."
+                        )
+                        self._stale_target_logged = True
 
             if not self.has_target or self.target_pose is None:
                 command_pose = np.array(self.rtde_r.getActualTCPPose())
@@ -185,6 +204,8 @@ class UR5e:
                 elif all(x == -1 for x in right_hand[:5]):
                     self.target_pose = None
                     self.has_target = False
+                    self.last_target_time = None
+                    self._stale_target_logged = False
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
                 else:
