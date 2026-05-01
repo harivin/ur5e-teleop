@@ -338,6 +338,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
             elif command == '<Reset>':
                 self.robot_origin[side] = None
                 self.phone_origin[side] = None
+                self.rot_locked[side] = False
                 with self._state_lock:
                     self._state[side]['vel'] = None
                     self._state[side]['command'] = None

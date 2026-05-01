@@ -45,6 +45,7 @@ class UR5e:
 
         self.rot_locked = False
         self.locked_rotvec = None
+        self.locked_command_rotvec = None
         self.locked_yaw = 0.0
 
         self.target_pose = None
@@ -144,9 +145,17 @@ class UR5e:
             R_snap = U @ Vt
         return Rotation.from_matrix(R_snap).as_rotvec()
 
+    def _apply_rotation_lock(self, target_rotvec):
+        locked = Rotation.from_rotvec(self.locked_rotvec)
+        target = Rotation.from_rotvec(target_rotvec)
+        delta_rotvec = (locked.inv() * target).as_rotvec()
+        twist_z = np.array([0.0, 0.0, delta_rotvec[2]])
+        return (locked * Rotation.from_rotvec(twist_z)).as_rotvec()
+
     def _set_target(self, target_pos, target_rotvec):
         if self.rot_locked and self.locked_rotvec is not None:
-            target_rotvec = self.locked_rotvec
+            target_rotvec = self._apply_rotation_lock(target_rotvec)
+            self.locked_command_rotvec = target_rotvec.copy()
         self.target_pose = np.concatenate([target_pos, target_rotvec])
         self.has_target = True
         self.last_target_time = time.time()
@@ -171,7 +180,11 @@ class UR5e:
                         self._stale_target_logged = True
 
             if not self.has_target or self.target_pose is None:
-                command_pose = np.array(self.rtde_r.getActualTCPPose())
+                current = np.array(self.rtde_r.getActualTCPPose())
+                if self.rot_locked and self.locked_command_rotvec is not None:
+                    command_pose = np.concatenate([current[:3], self.locked_command_rotvec])
+                else:
+                    command_pose = current
             else:
                 command_pose = self.target_pose
 
@@ -206,18 +219,24 @@ class UR5e:
                     self.has_target = False
                     self.last_target_time = None
                     self._stale_target_logged = False
+                    self.rot_locked = False
+                    self.locked_rotvec = None
+                    self.locked_command_rotvec = None
+                    self.locked_yaw = 0.0
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
                 else:
                     if len(right_hand) >= 9 and right_hand[8] == 1 and not self.rot_locked:
                         current = self.rtde_r.getActualTCPPose()
                         self.locked_rotvec = self._snap_to_nearest_90(current[3:])
+                        self.locked_command_rotvec = self.locked_rotvec.copy()
                         self.locked_yaw = 0.0
                         self.rot_locked = True
                         self.logger.info(f"Rotation locked: {np.round(self.locked_rotvec, 3)}")
                     elif len(right_hand) >= 9 and right_hand[8] == 0 and self.rot_locked:
                         self.rot_locked = False
                         self.locked_rotvec = None
+                        self.locked_command_rotvec = None
                         self.locked_yaw = 0.0
                         self.logger.info("Rotation unlocked")
                     if right_hand[7] == 1:
