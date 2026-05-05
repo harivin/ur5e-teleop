@@ -8,6 +8,11 @@ from mpl_toolkits.mplot3d import Axes3D
 from pathlib import Path
 
 
+UR5E_DH_A = np.array([0.0, -0.425, -0.3922, 0.0, 0.0, 0.0])
+UR5E_DH_D = np.array([0.1625, 0.0, 0.0, 0.1333, 0.0997, 0.0996])
+UR5E_DH_ALPHA = np.array([np.pi / 2, 0.0, 0.0, np.pi / 2, -np.pi / 2, 0.0])
+
+
 def load(path):
     d = np.load(path, allow_pickle=True)
     joints = d['joints'] if 'joints' in d else np.zeros((len(d['t']), 6))
@@ -15,15 +20,48 @@ def load(path):
     return d['t'], d['eef'], d['gripper'], d['phone'], joints, events
 
 
+def _dh_transform(a, alpha, d, theta):
+    ct, st = np.cos(theta), np.sin(theta)
+    ca, sa = np.cos(alpha), np.sin(alpha)
+    return np.array([
+        [ct, -st * ca, st * sa, a * ct],
+        [st, ct * ca, -ct * sa, a * st],
+        [0.0, sa, ca, d],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+
+
+def ur5e_fk(joint_angles):
+    tform = np.eye(4)
+    points = [tform[:3, 3].copy()]
+    frames = [tform.copy()]
+    for a, d, alpha, theta in zip(UR5E_DH_A, UR5E_DH_D, UR5E_DH_ALPHA, joint_angles):
+        tform = tform @ _dh_transform(a, alpha, d, theta)
+        points.append(tform[:3, 3].copy())
+        frames.append(tform.copy())
+    return np.array(points), frames
+
+
+def set_equal_3d(ax, points, pad=0.15):
+    mins = points.min(axis=0) - pad
+    maxs = points.max(axis=0) + pad
+    center = (mins + maxs) / 2.0
+    radius = max(np.max(maxs - mins) / 2.0, 0.25)
+    ax.set_xlim(center[0] - radius, center[0] + radius)
+    ax.set_ylim(center[1] - radius, center[1] + radius)
+    ax.set_zlim(max(0.0, center[2] - radius), center[2] + radius)
+
+
 def run(path):
     t, eef, gripper, phone, joints, events = load(path)
     n = len(t)
+    robot_points = np.array([ur5e_fk(j)[0] for j in joints])
 
-    fig = plt.figure(figsize=(16, 10))
+    fig = plt.figure(figsize=(18, 10))
     fig.suptitle(Path(path).stem, fontsize=9)
     plt.subplots_adjust(bottom=0.10, left=0.02, right=0.98, top=0.93)
 
-    gs = gridspec.GridSpec(2, 2, width_ratios=[1, 2], hspace=0.4, wspace=0.1,
+    gs = gridspec.GridSpec(2, 3, width_ratios=[1.0, 1.4, 1.6], hspace=0.35, wspace=0.12,
                            left=0.02, right=0.98, top=0.93, bottom=0.10)
 
     # Left panel shows text values
@@ -33,7 +71,27 @@ def run(path):
                         fontsize=9, family='monospace', va='top',
                         bbox=dict(boxstyle='round', facecolor='#f0f0f0', alpha=0.8))
 
-    ax_eef = fig.add_subplot(gs[0, 1], projection='3d')
+    ax_robot = fig.add_subplot(gs[:, 1], projection='3d')
+    arm_pts, arm_frames = ur5e_fk(joints[0])
+    arm_line = ax_robot.plot(arm_pts[:, 0], arm_pts[:, 1], arm_pts[:, 2],
+                             '-o', color='black', lw=3, ms=5)[0]
+    claw_lines = [
+        ax_robot.plot([], [], [], color='crimson', lw=2)[0],
+        ax_robot.plot([], [], [], color='crimson', lw=2)[0],
+        ax_robot.plot([], [], [], color='crimson', lw=2)[0],
+    ]
+    frame_lines = [
+        ax_robot.plot([], [], [], color='red', lw=2)[0],
+        ax_robot.plot([], [], [], color='green', lw=2)[0],
+        ax_robot.plot([], [], [], color='blue', lw=2)[0],
+    ]
+    ax_robot.set_title('UR5e joint posture', fontsize=9)
+    ax_robot.set_xlabel('X', fontsize=7); ax_robot.set_ylabel('Y', fontsize=7); ax_robot.set_zlabel('Z', fontsize=7)
+    ax_robot.tick_params(labelsize=6)
+    set_equal_3d(ax_robot, robot_points.reshape(-1, 3))
+    ax_robot.view_init(elev=24, azim=-55)
+
+    ax_eef = fig.add_subplot(gs[0, 2], projection='3d')
     ax_eef.plot(eef[:, 0], eef[:, 1], eef[:, 2], color='steelblue', lw=1, alpha=0.5)
     ax_eef.scatter(*eef[0, :3], c='green', s=40, zorder=5)
     ax_eef.scatter(*eef[-1, :3], c='red', s=40, zorder=5)
@@ -49,7 +107,7 @@ def run(path):
     ax_eef.set_xlabel('X', fontsize=7); ax_eef.set_ylabel('Y', fontsize=7); ax_eef.set_zlabel('Z', fontsize=7)
     ax_eef.tick_params(labelsize=6)
 
-    ax_phone = fig.add_subplot(gs[1, 1], projection='3d')
+    ax_phone = fig.add_subplot(gs[1, 2], projection='3d')
     ax_phone.plot(phone[:, 0], phone[:, 1], phone[:, 2], color='darkorange', lw=1, alpha=0.5)
     ax_phone.scatter(*phone[0], c='green', s=40, zorder=5)
     ax_phone.scatter(*phone[-1], c='red', s=40, zorder=5)
@@ -120,9 +178,38 @@ def run(path):
 
     info.set_text(fmt_text(0))
 
+    def update_robot(idx):
+        pts, frames = ur5e_fk(joints[idx])
+        arm_line.set_data_3d(pts[:, 0], pts[:, 1], pts[:, 2])
+
+        tool = frames[-1]
+        origin = tool[:3, 3]
+        axes = tool[:3, :3]
+        for line, axis, scale in zip(frame_lines, axes.T, [0.10, 0.10, 0.10]):
+            end = origin + axis * scale
+            line.set_data_3d([origin[0], end[0]], [origin[1], end[1]], [origin[2], end[2]])
+
+        jaw_center = origin + axes[:, 2] * 0.06
+        jaw_span = axes[:, 1] * 0.035
+        jaw_forward = axes[:, 2] * 0.08
+        palm_left = jaw_center - jaw_span
+        palm_right = jaw_center + jaw_span
+        finger_left = palm_left + jaw_forward
+        finger_right = palm_right + jaw_forward
+        claw_segments = [
+            (palm_left, palm_right),
+            (palm_left, finger_left),
+            (palm_right, finger_right),
+        ]
+        for line, (start, end) in zip(claw_lines, claw_segments):
+            line.set_data_3d([start[0], end[0]], [start[1], end[1]], [start[2], end[2]])
+
+    update_robot(0)
+
     def update(val):
         idx = int(np.searchsorted(t, slider.val))
         idx = np.clip(idx, 0, n - 1)
+        update_robot(idx)
         dot_eef.set_data_3d([eef[idx, 0]], [eef[idx, 1]], [eef[idx, 2]])
         dot_phone.set_data_3d([phone[idx, 0]], [phone[idx, 1]], [phone[idx, 2]])
         info.set_text(fmt_text(idx))

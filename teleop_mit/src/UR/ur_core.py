@@ -225,6 +225,9 @@ class UR5e:
                     self.locked_yaw = 0.0
                     self.rtde_c.servoStop()
                     self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
+                    self.logger.warn("Reset complete; motion disabled until fresh Start Teleop.")
+                    self.steps += 1
+                    return self.get_observation(), 0, False, {}
                 else:
                     if len(right_hand) >= 9 and right_hand[8] == 1 and not self.rot_locked:
                         current = self.rtde_r.getActualTCPPose()

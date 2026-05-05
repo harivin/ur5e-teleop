@@ -8,6 +8,7 @@ import numpy as np
 from pathlib import Path
 from datetime import datetime
 import telemoma
+from ament_index_python.packages import get_package_share_directory
 from telemoma.human_interface.teleop_policy import TeleopPolicy
 from importlib.machinery import SourceFileLoader
 from .ur_core import UR5e
@@ -67,9 +68,11 @@ class ExperimentLogger:
                  joints=np.array(self.joint_positions),
                  events=ev)
         print(f'[LOGGER] Saved {len(self.timestamps)} samples → {npz_path}')
-        replay_script = Path(__file__).parents[2] / 'scripts' / 'replay.py'
+        replay_script = Path(get_package_share_directory('teleop_mit')) / 'scripts' / 'replay.py'
         if replay_script.exists():
             subprocess.Popen(['python3', str(replay_script), str(npz_path)])
+        else:
+            print(f'[LOGGER] Replay script not found: {replay_script}')
 
 _DEFAULT_CONFIG = str(Path(telemoma.__path__[0]) / 'configs' / 'only_mobile_phone.py')
 

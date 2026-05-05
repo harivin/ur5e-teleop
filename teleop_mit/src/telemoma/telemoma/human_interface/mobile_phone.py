@@ -204,6 +204,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 "prev_gripper": False,
                 "gripper_toggle": False,
                 "command": None,
+                "needs_fresh_start_after_reset": False,
             }
             for side in ['right', 'left']
         }
@@ -242,7 +243,28 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         elif cmd == '<LockRot>':
                             self.rot_locked[side] = not self.rot_locked[side]
                             print(f'[ROT LOCK] {side}: {"locked" if self.rot_locked[side] else "unlocked"}')
+                        elif cmd == '<Reset>':
+                            with self._state_lock:
+                                self._state[side]['pos'] = None
+                                self._state[side]['quat'] = None
+                                self._state[side]['vel'] = None
+                                self._state[side]['last_packet_time'] = None
+                                self._state[side]['movement_enabled'] = False
+                                self._state[side]['command'] = '<Reset>'
+                                self._state[side]['needs_fresh_start_after_reset'] = True
+                            with self.phone_reader._lock:
+                                self.phone_reader.latest_pose[side] = None
+                            self.robot_origin[side] = None
+                            self.phone_origin[side] = None
+                            self.reset_origin[side] = False
+                            self.rot_locked[side] = False
+                            print(f'[RESET] {side}: motion disabled until fresh <Start>')
+                            break
                         elif cmd == '<Start>':
+                            with self._state_lock:
+                                if self._state[side]['needs_fresh_start_after_reset']:
+                                    print(f'[RESET] {side}: fresh <Start> received; motion re-enabled')
+                                self._state[side]['needs_fresh_start_after_reset'] = False
                             self.reset_origin[side] = True
 
                     last_t, last_pkt = pkts[-1]
@@ -251,6 +273,19 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     quat = last_pkt['quat']
 
                     if command in ['<ExpStart>', '<ExpStop>']:
+                        continue
+
+                    with self._state_lock:
+                        waiting_for_start = self._state[side]['needs_fresh_start_after_reset']
+                        reset_pending = self._state[side]['command'] == '<Reset>'
+
+                    if reset_pending:
+                        continue
+
+                    if waiting_for_start and command != '<Start>':
+                        with self._state_lock:
+                            self._state[side]["movement_enabled"] = False
+                            self._state[side]['command'] = None
                         continue
 
                     with self._state_lock:
@@ -286,6 +321,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
             gripper_toggle = self._state[side]["gripper_toggle"]
             movement_enabled = self._state[side]["movement_enabled"]
             command = self._state[side]["command"]
+            waiting_for_start = self._state[side]["needs_fresh_start_after_reset"]
             self._state[side]["gripper_toggle"] = False
         with self.phone_reader._lock:
             latest = self.phone_reader.latest_pose[side]
@@ -354,6 +390,9 @@ class MobilePhonePolicy(BaseTeleopInterface):
             if command in ['<Reset>', '<End>']:
                 with self._state_lock:
                     self._state[side]['command'] = None
+
+        if waiting_for_start:
+            return np.concatenate([null_action, [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
         return np.concatenate([null_action, [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
