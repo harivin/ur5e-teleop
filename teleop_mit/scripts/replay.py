@@ -11,6 +11,11 @@ from pathlib import Path
 UR5E_DH_A = np.array([0.0, -0.425, -0.3922, 0.0, 0.0, 0.0])
 UR5E_DH_D = np.array([0.1625, 0.0, 0.0, 0.1333, 0.0997, 0.0996])
 UR5E_DH_ALPHA = np.array([np.pi / 2, 0.0, 0.0, np.pi / 2, -np.pi / 2, 0.0])
+ROBOT_VIEW_ROT = np.array([
+    [0.0, 1.0, 0.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0],
+])
 
 
 def load(path):
@@ -39,7 +44,15 @@ def ur5e_fk(joint_angles):
         tform = tform @ _dh_transform(a, alpha, d, theta)
         points.append(tform[:3, 3].copy())
         frames.append(tform.copy())
-    return np.array(points), frames
+
+    points = np.array(points) @ ROBOT_VIEW_ROT.T
+    rotated_frames = []
+    for frame in frames:
+        rotated = frame.copy()
+        rotated[:3, :3] = ROBOT_VIEW_ROT @ rotated[:3, :3]
+        rotated[:3, 3] = ROBOT_VIEW_ROT @ rotated[:3, 3]
+        rotated_frames.append(rotated)
+    return points, rotated_frames
 
 
 def set_equal_3d(ax, points, pad=0.15):

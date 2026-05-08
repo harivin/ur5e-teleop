@@ -23,6 +23,8 @@ SERVO_GAIN = 300
 
 MAX_POS_SPEED = 1.0           # m/s
 MAX_ROT_SPEED = 2.0           # rad/s
+MAX_TARGET_JUMP_POS = 0.20    # m
+MAX_TARGET_JUMP_ROT = 1.25    # rad
 
 JOINT_LIMITS = np.array([6.28, 6.28, 3.14, 6.28, 6.28, 6.28])
 JOINT_SOFT_MARGIN = 0.3
@@ -156,10 +158,31 @@ class UR5e:
         if self.rot_locked and self.locked_rotvec is not None:
             target_rotvec = self._apply_rotation_lock(target_rotvec)
             self.locked_command_rotvec = target_rotvec.copy()
+
+        current = np.array(self.rtde_r.getActualTCPPose())
+        pos_jump = np.linalg.norm(target_pos - current[:3])
+        rot_jump = (Rotation.from_rotvec(current[3:]).inv()
+                    * Rotation.from_rotvec(target_rotvec)).magnitude()
+        if pos_jump > MAX_TARGET_JUMP_POS or rot_jump > MAX_TARGET_JUMP_ROT:
+            self.target_pose = None
+            self.has_target = False
+            self.last_target_time = None
+            self._stale_target_logged = False
+            self.logger.warn(
+                "Rejected unsafe target jump; waiting for fresh Start Teleop. "
+                f"pos={pos_jump:.3f}m rot={rot_jump:.3f}rad"
+            )
+            try:
+                self.rtde_c.servoStop()
+            except Exception:
+                pass
+            return False
+
         self.target_pose = np.concatenate([target_pos, target_rotvec])
         self.has_target = True
         self.last_target_time = time.time()
         self._stale_target_logged = False
+        return True
 
     def _stream(self):
         if not self.connected:
@@ -243,7 +266,9 @@ class UR5e:
                         self.locked_yaw = 0.0
                         self.logger.info("Rotation unlocked")
                     if right_hand[7] == 1:
-                        self._set_target(right_hand[:3], right_hand[3:6])
+                        if not self._set_target(right_hand[:3], right_hand[3:6]):
+                            self.steps += 1
+                            return self.get_observation(), 0, False, {}
 
         self._stream()
 
