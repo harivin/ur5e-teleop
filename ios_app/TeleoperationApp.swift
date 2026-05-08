@@ -38,6 +38,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         session.delegate = self
         setupARSession()
         initializeSocket()
+        sendControlMode(controlMode)
     }
 
     deinit {
@@ -91,8 +92,20 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         guard Self.controlModes.contains(mode) else { return }
         controlMode = mode
         UserDefaults.standard.set(mode, forKey: Self.controlModeKey)
-        sendData("<ControlMode:\(mode)>")
+        sendControlMode(mode)
         print("Control mode set to \(mode)")
+    }
+
+    func sendControlMode(_ mode: String) {
+        guard Self.controlModes.contains(mode) else { return }
+        let command = "<ControlMode:\(mode)>"
+        sendData(command)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+            self.sendData(command)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            self.sendData(command)
+        }
     }
 
     func startExperiment() {
@@ -135,15 +148,15 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             trackingState = "unknown"
         }
 
-        guard startTrack || startTrackPrevious else { return }
-
         let camera = frame.camera
         let pose = camera.transform
         let translation = SIMD3<Float>(pose.columns.3.x, pose.columns.3.y, pose.columns.3.z)
         let rotation = simd_quatf(pose)
 
         let command: String
-        if !initialPoseSent {
+        if !startTrack && !startTrackPrevious {
+            command = "<Idle>"
+        } else if !initialPoseSent {
             command = "<Start>"
         } else if startTrackPrevious && !startTrack {
             command = "<End>"
@@ -164,7 +177,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             print("[DIAG] Dropped (tracking=\(trackingState)) seq=\(seqNum)")
         }
 
-        if !initialPoseSent {
+        if command == "<Start>" {
             initialPoseSent = true
         }
 
@@ -203,12 +216,21 @@ struct SettingsSheet: View {
                         .foregroundColor(.secondary)
                 }
                 Section(header: Text("Control Mode")) {
-                    Picker("Control Mode", selection: $controlModeInput) {
-                        ForEach(ARSessionManager.controlModes, id: \.self) { mode in
-                            Text(mode).tag(mode)
+                    ForEach(ARSessionManager.controlModes, id: \.self) { mode in
+                        Button(action: {
+                            controlModeInput = mode
+                        }) {
+                            HStack {
+                                Text(mode)
+                                    .foregroundColor(.primary)
+                                Spacer()
+                                if controlModeInput == mode {
+                                    Image(systemName: "checkmark")
+                                        .foregroundColor(.blue)
+                                }
+                            }
                         }
                     }
-                    .pickerStyle(.segmented)
                     Text("Lower modes reduce translation and rotation sensitivity for new users.")
                         .font(.caption)
                         .foregroundColor(.secondary)

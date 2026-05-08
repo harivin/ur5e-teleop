@@ -13,6 +13,13 @@ _SEQ_RE = re.compile(r'^<seq:(\d+)>\s*')
 _BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
 
 BUFFER_SIZE = 4096
+STABLE_START_WINDOW_SEC = 0.5
+STABLE_START_STILLNESS_SEC = 0.15
+STABLE_START_MAX_GAP_SEC = 0.20
+STABLE_START_MAX_POS_STEP = 0.12
+STABLE_START_MAX_ROT_STEP = np.deg2rad(45.0)
+STABLE_START_MAX_SPEED = 0.75
+STABLE_START_MAX_ANGULAR_SPEED = np.deg2rad(90.0)
 CONTROL_MODE_PRESETS = {
     'Beginner': {
         'position_gain': 0.35,
@@ -56,6 +63,7 @@ class iPhoneReader:
 
         self._queue = {'right': [], 'left': []}
         self.latest_pose = {'right': None, 'left': None}
+        self.pose_history = {'right': [], 'left': []}
         self._highest_seq = {'right': -1, 'left': -1}
         self._lock = threading.Lock()
 
@@ -137,8 +145,13 @@ class iPhoneReader:
             if parsed is not None:
                 with self._lock:
                     self._queue[side].append((now, parsed))
-                    if parsed['command'] in ['<Start>', '<Track>', '<End>']:
+                    if parsed['command'] in ['<Idle>', '<Start>', '<Track>', '<End>']:
                         self.latest_pose[side] = (now, parsed['pos'].copy(), parsed['quat'].copy())
+                        self.pose_history[side].append((now, parsed['pos'].copy(), parsed['quat'].copy()))
+                        cutoff = now - 2.0
+                        self.pose_history[side] = [
+                            item for item in self.pose_history[side] if item[0] >= cutoff
+                        ]
 
             if time.time() - self._stats_last_print >= 5.0:
                 for s in ['right', 'left']:
@@ -167,8 +180,8 @@ class iPhoneReader:
             params = np.array([float(s) for s in parts[1:]])
             return dict(
                 command=command,
-                pos=params[:3] if command in ['<Start>', '<Track>', '<End>'] else np.zeros(3),
-                quat=np.r_[params[4:7], params[3]] if command in ['<Start>', '<Track>', '<End>'] else np.r_[np.zeros(3), 1],
+                pos=params[:3] if command in ['<Idle>', '<Start>', '<Track>', '<End>'] else np.zeros(3),
+                quat=np.r_[params[4:7], params[3]] if command in ['<Idle>', '<Start>', '<Track>', '<End>'] else np.r_[np.zeros(3), 1],
             )
         except ValueError:
             self.stats[side]['bad'] += 1
@@ -268,6 +281,53 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.robot_origin = {'right': None, 'left': None}
         self.phone_origin = {'right': None, 'left': None}
 
+    def _stable_start_ok(self, side):
+        now = time.time()
+        with self.phone_reader._lock:
+            history = list(self.phone_reader.pose_history[side])
+        warmup_history = [item for item in history if now - item[0] <= STABLE_START_WINDOW_SEC]
+        if len(warmup_history) < 3:
+            return False, "not enough recent pose frames"
+
+        warmup_times = np.array([item[0] for item in warmup_history])
+        gaps = np.diff(warmup_times)
+        if len(gaps) == 0 or np.max(gaps) > STABLE_START_MAX_GAP_SEC:
+            max_gap = float(np.max(gaps)) if len(gaps) else 0.0
+            return False, f"packet gap {max_gap * 1000:.0f}ms"
+
+        still_history = [item for item in warmup_history if now - item[0] <= STABLE_START_STILLNESS_SEC]
+        if len(still_history) < 3:
+            return False, "not enough stillness frames"
+
+        times = np.array([item[0] for item in still_history])
+        positions = np.array([item[1] for item in still_history])
+        quats = [item[2] for item in still_history]
+
+        pos_steps = np.linalg.norm(np.diff(positions, axis=0), axis=1)
+        if len(pos_steps) and np.max(pos_steps) > STABLE_START_MAX_POS_STEP:
+            return False, f"pose jump {np.max(pos_steps) * 1000:.0f}mm"
+
+        rot_steps = []
+        for q_prev, q_cur in zip(quats[:-1], quats[1:]):
+            rot_steps.append((Rotation.from_quat(q_prev).inv() * Rotation.from_quat(q_cur)).magnitude())
+        if rot_steps and max(rot_steps) > STABLE_START_MAX_ROT_STEP:
+            return False, f"rotation jump {np.rad2deg(max(rot_steps)):.1f}deg"
+
+        duration = times[-1] - times[0]
+        if duration <= 0:
+            return False, "zero pose window"
+        phone_speed = np.linalg.norm(positions[-1] - positions[0]) / duration
+        if phone_speed > STABLE_START_MAX_SPEED:
+            return False, f"phone moving {phone_speed:.2f}m/s"
+
+        if len(quats) >= 2:
+            angular_delta = (Rotation.from_quat(quats[0]).inv() * Rotation.from_quat(quats[-1])).magnitude()
+            angular_speed = angular_delta / duration
+            if angular_speed > STABLE_START_MAX_ANGULAR_SPEED:
+                return False, f"phone rotating {np.rad2deg(angular_speed):.0f}deg/s"
+
+        return True, f"stable {duration:.2f}s"
+
     def _update_internal_state(self):
         while self.running:
             time.sleep(0.002)
@@ -281,6 +341,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     with self._state_lock:
                         self._state[side]["controller_on"] = True
 
+                    start_rejected = False
                     for _, pkt in pkts:
                         cmd = pkt['command']
                         if cmd == '<ExpStart>':
@@ -291,6 +352,12 @@ class MobilePhonePolicy(BaseTeleopInterface):
                             if self.experiment_running:
                                 self.experiment_running = False
                                 print('[EXPERIMENT] Stopped')
+                        elif cmd in ['<End>', '<Idle>']:
+                            with self._state_lock:
+                                self._state[side]["movement_enabled"] = False
+                                self._state[side]['command'] = None
+                                self._state[side]['vel'] = None
+                                self._state[side]['last_packet_time'] = None
                         elif cmd == '<Gripper>':
                             with self._state_lock:
                                 self._state[side]["gripper_toggle"] = True
@@ -324,6 +391,21 @@ class MobilePhonePolicy(BaseTeleopInterface):
                             print(f'[RESET] {side}: motion disabled until fresh <Start>')
                             break
                         elif cmd == '<Start>':
+                            ok, reason = self._stable_start_ok(side)
+                            if not ok:
+                                with self._state_lock:
+                                    self._state[side]["movement_enabled"] = False
+                                    self._state[side]['command'] = None
+                                    self._state[side]['pos'] = None
+                                    self._state[side]['quat'] = None
+                                    self._state[side]['vel'] = None
+                                self.robot_origin[side] = None
+                                self.phone_origin[side] = None
+                                self.reset_origin[side] = False
+                                print(f'[START REJECTED] {side}: {reason}')
+                                start_rejected = True
+                                break
+                            print(f'[START ACCEPTED] {side}: {reason}')
                             if self.pending_control_mode is not None:
                                 self._apply_control_mode(self.pending_control_mode)
                                 self.pending_control_mode = None
@@ -333,12 +415,16 @@ class MobilePhonePolicy(BaseTeleopInterface):
                                 self._state[side]['needs_fresh_start_after_reset'] = False
                             self.reset_origin[side] = True
 
+                    if start_rejected:
+                        continue
+
                     last_t, last_pkt = pkts[-1]
                     command = last_pkt['command']
                     pos = last_pkt['pos']
                     quat = last_pkt['quat']
 
-                    if command in ['<ExpStart>', '<ExpStop>'] or self._extract_control_mode(command) is not None:
+                    if (command in ['<Idle>', '<ExpStart>', '<ExpStop>']
+                            or self._extract_control_mode(command) is not None):
                         continue
 
                     with self._state_lock:
