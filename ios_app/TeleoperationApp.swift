@@ -9,6 +9,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     @Published var startTrackPrevious: Bool = false
     @Published var experimentRunning: Bool = false
     @Published var rotLocked: Bool = false
+    @Published var controlMode: String
 
     private var seqNum: Int = 0
     private var lastFrameTime: Double = 0
@@ -22,6 +23,9 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     static let defaultIP = "192.0.0.2"
     static let ipKey = "robot_ip"
+    static let controlModeKey = "control_mode"
+    static let defaultControlMode = "Intermediate"
+    static let controlModes = ["Beginner", "Intermediate", "Expert", "Pro"]
 
     var robotIP: String {
         get { UserDefaults.standard.string(forKey: Self.ipKey) ?? Self.defaultIP }
@@ -29,6 +33,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     }
 
     override init() {
+        controlMode = UserDefaults.standard.string(forKey: Self.controlModeKey) ?? Self.defaultControlMode
         super.init()
         session.delegate = self
         setupARSession()
@@ -80,6 +85,14 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
                 print("[UDP ERROR] Darwin.send failed! Errno: \(errno)")
             }
         }
+    }
+
+    func setControlMode(_ mode: String) {
+        guard Self.controlModes.contains(mode) else { return }
+        controlMode = mode
+        UserDefaults.standard.set(mode, forKey: Self.controlModeKey)
+        sendData("<ControlMode:\(mode)>")
+        print("Control mode set to \(mode)")
     }
 
     func startExperiment() {
@@ -175,6 +188,7 @@ struct SettingsSheet: View {
     @EnvironmentObject var arSessionManager: ARSessionManager
     @Environment(\.dismiss) var dismiss
     @State private var ipInput: String = ""
+    @State private var controlModeInput: String = ARSessionManager.defaultControlMode
 
     var body: some View {
         NavigationView {
@@ -186,6 +200,17 @@ struct SettingsSheet: View {
                 }
                 Section {
                     Text("Current: \(arSessionManager.robotIP)")
+                        .foregroundColor(.secondary)
+                }
+                Section(header: Text("Control Mode")) {
+                    Picker("Control Mode", selection: $controlModeInput) {
+                        ForEach(ARSessionManager.controlModes, id: \.self) { mode in
+                            Text(mode).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Lower modes reduce translation and rotation sensitivity for new users.")
+                        .font(.caption)
                         .foregroundColor(.secondary)
                 }
                 Section(header: Text("Permissions")) {
@@ -209,11 +234,15 @@ struct SettingsSheet: View {
                         arSessionManager.robotIP = trimmed
                         arSessionManager.initializeSocket()
                     }
+                    arSessionManager.setControlMode(controlModeInput)
                     dismiss()
                 }
             )
         }
-        .onAppear { ipInput = arSessionManager.robotIP }
+        .onAppear {
+            ipInput = arSessionManager.robotIP
+            controlModeInput = arSessionManager.controlMode
+        }
     }
 }
 

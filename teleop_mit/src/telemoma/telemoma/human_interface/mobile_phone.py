@@ -13,6 +13,33 @@ _SEQ_RE = re.compile(r'^<seq:(\d+)>\s*')
 _BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
 
 BUFFER_SIZE = 4096
+CONTROL_MODE_PRESETS = {
+    'Beginner': {
+        'position_gain': 0.35,
+        'rotation_gain': 0.35,
+        'position_deadband': 0.004,
+        'rotation_deadband': np.deg2rad(2.0),
+    },
+    'Intermediate': {
+        'position_gain': 0.50,
+        'rotation_gain': 0.50,
+        'position_deadband': 0.003,
+        'rotation_deadband': np.deg2rad(1.5),
+    },
+    'Expert': {
+        'position_gain': 0.70,
+        'rotation_gain': 0.75,
+        'position_deadband': 0.002,
+        'rotation_deadband': np.deg2rad(1.0),
+    },
+    'Pro': {
+        'position_gain': 1.00,
+        'rotation_gain': 1.00,
+        'position_deadband': 0.001,
+        'rotation_deadband': np.deg2rad(0.5),
+    },
+}
+DEFAULT_CONTROL_MODE = 'Intermediate'
 
 class iPhoneReader:
 
@@ -173,7 +200,9 @@ class MobilePhonePolicy(BaseTeleopInterface):
                  coordinate_change: np.ndarray = None, rot_matrix: np.ndarray = None) -> None:
 
         self.running = True
-        self.position_gain = 0.7
+        self.control_mode = DEFAULT_CONTROL_MODE
+        self.pending_control_mode = None
+        self._apply_control_mode(DEFAULT_CONTROL_MODE, announce=False)
         self.coordinate_change = coordinate_change if coordinate_change is not None else np.eye(3)
         self.rot_matrix = rot_matrix if rot_matrix is not None else np.eye(3)
 
@@ -184,6 +213,31 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
         self.phone_reader = iPhoneReader(address, port)
         self.reset_state()
+
+    def _apply_control_mode(self, mode, announce=True):
+        preset = CONTROL_MODE_PRESETS.get(mode)
+        if preset is None:
+            print(f'[CONTROL MODE] Ignoring unknown mode: {mode}')
+            return False
+        self.control_mode = mode
+        self.position_gain = preset['position_gain']
+        self.rotation_gain = preset['rotation_gain']
+        self.position_deadband = preset['position_deadband']
+        self.rotation_deadband = preset['rotation_deadband']
+        if announce:
+            print(
+                f'[CONTROL MODE] {mode}: '
+                f'pos_gain={self.position_gain:.2f} rot_gain={self.rotation_gain:.2f} '
+                f'pos_deadband={self.position_deadband * 1000:.1f}mm '
+                f'rot_deadband={np.rad2deg(self.rotation_deadband):.1f}deg'
+            )
+        return True
+
+    def _extract_control_mode(self, command):
+        prefix = '<ControlMode:'
+        if not command.startswith(prefix) or not command.endswith('>'):
+            return None
+        return command[len(prefix):-1]
 
     def start(self):
         run_threaded_command(self._update_internal_state)
@@ -243,6 +297,15 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         elif cmd == '<LockRot>':
                             self.rot_locked[side] = not self.rot_locked[side]
                             print(f'[ROT LOCK] {side}: {"locked" if self.rot_locked[side] else "unlocked"}')
+                        elif self._extract_control_mode(cmd) is not None:
+                            mode = self._extract_control_mode(cmd)
+                            with self._state_lock:
+                                active = self._state[side]["movement_enabled"]
+                            if active:
+                                self.pending_control_mode = mode
+                                print(f'[CONTROL MODE] Queued {mode}; will apply on next <Start>')
+                            else:
+                                self._apply_control_mode(mode)
                         elif cmd == '<Reset>':
                             with self._state_lock:
                                 self._state[side]['pos'] = None
@@ -261,6 +324,9 @@ class MobilePhonePolicy(BaseTeleopInterface):
                             print(f'[RESET] {side}: motion disabled until fresh <Start>')
                             break
                         elif cmd == '<Start>':
+                            if self.pending_control_mode is not None:
+                                self._apply_control_mode(self.pending_control_mode)
+                                self.pending_control_mode = None
                             with self._state_lock:
                                 if self._state[side]['needs_fresh_start_after_reset']:
                                     print(f'[RESET] {side}: fresh <Start> received; motion re-enabled')
@@ -272,7 +338,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     pos = last_pkt['pos']
                     quat = last_pkt['quat']
 
-                    if command in ['<ExpStart>', '<ExpStop>']:
+                    if command in ['<ExpStart>', '<ExpStop>'] or self._extract_control_mode(command) is not None:
                         continue
 
                     with self._state_lock:
@@ -356,10 +422,16 @@ class MobilePhonePolicy(BaseTeleopInterface):
 
                 delta_world = predicted_pos - self.phone_origin[side]["pos"]
                 delta_local = R_p0.inv().apply(delta_world)
+                if np.linalg.norm(delta_local) < self.position_deadband:
+                    delta_local = np.zeros(3)
                 target_pos_offset = self.coordinate_change @ delta_local * self.position_gain
                 target_pos = self.robot_origin[side]["pos"] + target_pos_offset
 
                 phone_euler = self.rot_matrix @ (R_p0.inv() * R_p).as_euler('xyz')
+                if np.linalg.norm(phone_euler) < self.rotation_deadband:
+                    phone_euler = np.zeros(3)
+                else:
+                    phone_euler *= self.rotation_gain
                 R_target = Rotation.from_euler('xyz', phone_euler) * R_r0
                 target_rotvec = R_target.as_rotvec()
 
