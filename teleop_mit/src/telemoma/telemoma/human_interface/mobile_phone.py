@@ -26,24 +26,32 @@ CONTROL_MODE_PRESETS = {
         'rotation_gain': 0.35,
         'position_deadband': 0.004,
         'rotation_deadband': np.deg2rad(2.0),
+        'max_pos_speed': 1.00,
+        'max_rot_speed': 5.0,
     },
     'Intermediate': {
         'position_gain': 0.50,
         'rotation_gain': 0.50,
         'position_deadband': 0.003,
         'rotation_deadband': np.deg2rad(1.5),
+        'max_pos_speed': 1.60,
+        'max_rot_speed': 8.0,
     },
     'Expert': {
         'position_gain': 0.70,
         'rotation_gain': 0.75,
         'position_deadband': 0.002,
         'rotation_deadband': np.deg2rad(1.0),
+        'max_pos_speed': 2.30,
+        'max_rot_speed': 11.0,
     },
     'Pro': {
         'position_gain': 1.00,
         'rotation_gain': 1.00,
         'position_deadband': 0.001,
         'rotation_deadband': np.deg2rad(0.5),
+        'max_pos_speed': 3.00,
+        'max_rot_speed': 14.0,
     },
 }
 DEFAULT_CONTROL_MODE = 'Intermediate'
@@ -237,12 +245,16 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.rotation_gain = preset['rotation_gain']
         self.position_deadband = preset['position_deadband']
         self.rotation_deadband = preset['rotation_deadband']
+        self.max_pos_speed = preset['max_pos_speed']
+        self.max_rot_speed = preset['max_rot_speed']
         if announce:
             print(
                 f'[CONTROL MODE] {mode}: '
                 f'pos_gain={self.position_gain:.2f} rot_gain={self.rotation_gain:.2f} '
                 f'pos_deadband={self.position_deadband * 1000:.1f}mm '
-                f'rot_deadband={np.rad2deg(self.rotation_deadband):.1f}deg'
+                f'rot_deadband={np.rad2deg(self.rotation_deadband):.1f}deg '
+                f'max_pos_speed={self.max_pos_speed:.2f}m/s '
+                f'max_rot_speed={np.rad2deg(self.max_rot_speed):.0f}deg/s'
             )
         return True
 
@@ -526,7 +538,9 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     target_rotvec,
                     [self.target_gripper[side]],
                     [1],
-                    [int(self.rot_locked[side])]
+                    [int(self.rot_locked[side])],
+                    [self.max_pos_speed],
+                    [self.max_rot_speed]
                 ])
 
             elif command == '<Reset>':

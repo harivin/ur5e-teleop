@@ -51,9 +51,13 @@ class UR5e:
         self.locked_yaw = 0.0
 
         self.target_pose = None
+        self.command_pose = None
         self.has_target = False
         self.last_target_time = None
         self._stale_target_logged = False
+        self.max_pos_speed = MAX_POS_SPEED
+        self.max_rot_speed = MAX_ROT_SPEED
+        self._limiter_last_log = 0.0
 
 
         while not self.connected:
@@ -90,6 +94,7 @@ class UR5e:
             try:
                 self._init_rtde()
                 self.target_pose = None
+                self.command_pose = None
                 self.has_target = False
                 self.last_target_time = None
                 self._stale_target_logged = False
@@ -154,7 +159,8 @@ class UR5e:
         twist_z = np.array([0.0, 0.0, delta_rotvec[2]])
         return (locked * Rotation.from_rotvec(twist_z)).as_rotvec()
 
-    def _set_target(self, target_pos, target_rotvec):
+    def _set_target(self, target_pos, target_rotvec,
+                    max_pos_speed=MAX_POS_SPEED, max_rot_speed=MAX_ROT_SPEED):
         if self.rot_locked and self.locked_rotvec is not None:
             target_rotvec = self._apply_rotation_lock(target_rotvec)
             self.locked_command_rotvec = target_rotvec.copy()
@@ -165,6 +171,7 @@ class UR5e:
                     * Rotation.from_rotvec(target_rotvec)).magnitude()
         if pos_jump > MAX_TARGET_JUMP_POS or rot_jump > MAX_TARGET_JUMP_ROT:
             self.target_pose = None
+            self.command_pose = None
             self.has_target = False
             self.last_target_time = None
             self._stale_target_logged = False
@@ -179,10 +186,47 @@ class UR5e:
             return False
 
         self.target_pose = np.concatenate([target_pos, target_rotvec])
+        if np.isfinite(max_pos_speed) and max_pos_speed > 0:
+            self.max_pos_speed = float(max_pos_speed)
+        if np.isfinite(max_rot_speed) and max_rot_speed > 0:
+            self.max_rot_speed = float(max_rot_speed)
         self.has_target = True
         self.last_target_time = time.time()
         self._stale_target_logged = False
         return True
+
+    def _limited_command_pose(self, current_pose, target_pose, dt):
+        base_pose = self.command_pose if self.command_pose is not None else current_pose
+        command_pose = target_pose.copy()
+
+        pos_delta = target_pose[:3] - base_pose[:3]
+        pos_dist = np.linalg.norm(pos_delta)
+        max_pos_step = self.max_pos_speed * dt
+        pos_clipped = pos_dist > max_pos_step > 0.0
+        if pos_clipped:
+            command_pose[:3] = base_pose[:3] + pos_delta / pos_dist * max_pos_step
+
+        base_rot = Rotation.from_rotvec(base_pose[3:])
+        target_rot = Rotation.from_rotvec(target_pose[3:])
+        rot_delta = base_rot.inv() * target_rot
+        rot_dist = rot_delta.magnitude()
+        max_rot_step = self.max_rot_speed * dt
+        rot_clipped = rot_dist > max_rot_step > 0.0
+        if rot_clipped:
+            step_rotvec = rot_delta.as_rotvec() / rot_dist * max_rot_step
+            command_pose[3:] = (base_rot * Rotation.from_rotvec(step_rotvec)).as_rotvec()
+
+        if (pos_clipped or rot_clipped) and time.time() - self._limiter_last_log > 0.5:
+            self.logger.info(
+                "Limiter active | "
+                f"pos={pos_dist * 1000:.1f}mm limit={max_pos_step * 1000:.1f}mm "
+                f"rot={np.rad2deg(rot_dist):.1f}deg "
+                f"limit={np.rad2deg(max_rot_step):.1f}deg"
+            )
+            self._limiter_last_log = time.time()
+
+        self.command_pose = command_pose.copy()
+        return command_pose
 
     def _stream(self):
         if not self.connected:
@@ -194,6 +238,7 @@ class UR5e:
                 age = time.time() - self.last_target_time
                 if age > STALE_TARGET_TIMEOUT_SEC:
                     self.target_pose = None
+                    self.command_pose = None
                     self.has_target = False
                     self.last_target_time = None
                     if not self._stale_target_logged:
@@ -208,8 +253,10 @@ class UR5e:
                     command_pose = np.concatenate([current[:3], self.locked_command_rotvec])
                 else:
                     command_pose = current
+                self.command_pose = command_pose.copy()
             else:
-                command_pose = self.target_pose
+                current = np.array(self.rtde_r.getActualTCPPose())
+                command_pose = self._limited_command_pose(current, self.target_pose, dt)
 
             ok = self.rtde_c.servoL(command_pose.tolist(), SERVO_SPEED, SERVO_ACCEL,
                                     dt, SERVO_LOOKAHEAD, SERVO_GAIN)
@@ -239,6 +286,7 @@ class UR5e:
                     self.close_gripper(not self.gripper_closed)
                 elif all(x == -1 for x in right_hand[:5]):
                     self.target_pose = None
+                    self.command_pose = None
                     self.has_target = False
                     self.last_target_time = None
                     self._stale_target_logged = False
@@ -266,7 +314,12 @@ class UR5e:
                         self.locked_yaw = 0.0
                         self.logger.info("Rotation unlocked")
                     if right_hand[7] == 1:
-                        if not self._set_target(right_hand[:3], right_hand[3:6]):
+                        max_pos_speed = right_hand[9] if len(right_hand) >= 10 else MAX_POS_SPEED
+                        max_rot_speed = right_hand[10] if len(right_hand) >= 11 else MAX_ROT_SPEED
+                        if not self._set_target(
+                                right_hand[:3], right_hand[3:6],
+                                max_pos_speed=max_pos_speed,
+                                max_rot_speed=max_rot_speed):
                             self.steps += 1
                             return self.get_observation(), 0, False, {}
 
