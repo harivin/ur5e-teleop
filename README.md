@@ -70,13 +70,13 @@ Robot must be powered on and in **Remote Control** mode on the teach pendant. Th
 cd ~/ros2_ws && colcon build --packages-select teleop_mit && source install/setup.bash
 ```
 
-> `telemoma` is an editable pip install — changes there take effect immediately without a rebuild.
+> `telemoma` is an editable pip install - changes there take effect immediately without a rebuild.
 
 ---
 
 ## Notes
 
-- Control runs at 60 Hz via `ur-rtde` `servoL` — the ROS2 UR driver is not used
+- Control runs at 60 Hz via `ur-rtde` `servoL` - the ROS2 UR driver is not used
 - Robot IP default: `192.168.0.101`
 - Gripper connects on TCP port `63352` at the robot IP
 - To change input config, edit `teleop_mit/src/telemoma/telemoma/configs/only_mobile_phone.py`

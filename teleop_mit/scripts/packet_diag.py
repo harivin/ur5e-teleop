@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-UDP packet diagnostic listener — run this instead of the robot to diagnose
+UDP packet diagnostic listener - run this instead of the robot to diagnose
 phone-side ARKit drops vs network drops.
 
 Usage:

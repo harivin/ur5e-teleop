@@ -21,10 +21,9 @@ setup(
     ],
     install_requires=['setuptools'],
     zip_safe=True,
-    maintainer='user',
-    maintainer_email='user@todo.todo',
+    maintainer='hp',
     description='Teleoperation controller for UR5e',
-    license='TODO',
+    license='MIT',
     tests_require=['pytest'],
     entry_points={
         'console_scripts': [

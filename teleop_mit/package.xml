@@ -4,8 +4,8 @@
   <name>teleop_mit</name>
   <version>0.0.0</version>
   <description>Teleoperation controller for UR5e</description>
-  <maintainer email="user@todo.todo">user</maintainer>
-  <license>TODO</license>
+  <maintainer email="">hp</maintainer>
+  <license>MIT</license>
 
   <buildtool_depend>ament_python</buildtool_depend>
 

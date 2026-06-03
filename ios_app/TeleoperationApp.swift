@@ -126,7 +126,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
         let gap = lastFrameTime > 0 ? now - lastFrameTime : 0
         if gap > 0.05 && lastFrameTime > 0 {
-            print("[DIAG] Frame gap: \(String(format: "%.3f", gap))s — totalFrames=\(totalFrames) dropped=\(droppedFrames)")
+            print("[DIAG] Frame gap: \(String(format: "%.3f", gap))s - totalFrames=\(totalFrames) dropped=\(droppedFrames)")
         }
         lastFrameTime = now
 

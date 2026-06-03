@@ -164,28 +164,28 @@ def run(path):
         e = eef[idx]
         j = joints[idx]
         g = 'closed' if gripper[idx] < 0.5 else 'open'
-        collision_str = '  ⚠ COLLISION' if in_collision[idx] else '  OK'
+        collision_str = '  COLLISION' if in_collision[idx] else '  OK'
         return (
             f"t = {t[idx]:.2f} s\n\n"
-            f"── EEF position ──\n"
+            f"-- EEF position --\n"
             f"  X : {e[0]:+.4f} m\n"
             f"  Y : {e[1]:+.4f} m\n"
             f"  Z : {e[2]:+.4f} m\n\n"
-            f"── EEF quaternion ──\n"
+            f"-- EEF quaternion --\n"
             f"  qx: {e[3]:+.4f}\n"
             f"  qy: {e[4]:+.4f}\n"
             f"  qz: {e[5]:+.4f}\n"
             f"  qw: {e[6]:+.4f}\n\n"
-            f"── Joint angles (rad) ──\n"
+            f"-- Joint angles (rad) --\n"
             f"  J1: {j[0]:+.4f}\n"
             f"  J2: {j[1]:+.4f}\n"
             f"  J3: {j[2]:+.4f}\n"
             f"  J4: {j[3]:+.4f}\n"
             f"  J5: {j[4]:+.4f}\n"
             f"  J6: {j[5]:+.4f}\n\n"
-            f"── Gripper ──\n"
+            f"-- Gripper --\n"
             f"  {g}\n\n"
-            f"── Collision ──\n"
+            f"-- Collision --\n"
             f"{collision_str}"
         )
 

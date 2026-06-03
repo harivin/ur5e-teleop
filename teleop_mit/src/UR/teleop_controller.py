@@ -67,7 +67,7 @@ class ExperimentLogger:
                  phone=np.array(self.phone_positions),
                  joints=np.array(self.joint_positions),
                  events=ev)
-        print(f'[LOGGER] Saved {len(self.timestamps)} samples → {npz_path}')
+        print(f'[LOGGER] Saved {len(self.timestamps)} samples -> {npz_path}')
         replay_script = Path(get_package_share_directory('teleop_mit')) / 'scripts' / 'replay.py'
         if replay_script.exists():
             subprocess.Popen(['python3', str(replay_script), str(npz_path)])
