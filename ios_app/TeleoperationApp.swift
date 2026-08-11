@@ -331,7 +331,7 @@ struct ContentView: View {
                         Image(systemName: showCamera
                               ? "video.fill" : "video.slash.fill")
                             .font(.title2)
-                            .padding(.vertical)
+                            .padding()
                             .foregroundColor(showCamera ? .green : .white)
                     }
                     Button(action: { showSettings = true }) {
