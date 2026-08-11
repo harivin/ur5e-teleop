@@ -134,12 +134,17 @@ Resolution and FPS changes while streaming take the same path, which is why thos
 
 The four existing Target1.1 message types are unchanged, keeping the ported receiver wire-compatible: `register`, `offer`, `answer`, `ice`.
 
-Two additions, both sender → server → receiver and informational only — they do not let the app control anything, consistent with D2:
+Three additions. The first two are sender → server → receiver and informational only — they do not
+let the app control anything, consistent with D2. The third is server-originated:
 
-| Message | Payload | Purpose |
-|---|---|---|
-`camera_info` | `{label, width, height}` | App shows *which* camera it is watching |
-`stream_stopped` | — | Distinguishes a deliberate operator stop from a crash |
+| Message | Direction | Payload | Purpose |
+|---|---|---|---|
+`camera_info` | sender → receiver | `{label, width, height}` | App shows *which* camera it is watching |
+`stream_stopped` | sender → receiver | — | Distinguishes a deliberate operator stop from a crash |
+`receiver_disconnected` | server → sender | — | Added 2026-08-11. Without it the sender never learned the phone had left: `receiverReady` stayed true, "Start streaming" stayed enabled, and the offer was relayed to a null receiver and silently dropped, parking the operator on "Establishing WebRTC connection…" forever. The reverse direction (`sender_disconnected`) already existed; this restores the symmetry |
+
+The server enforces direction rather than assuming it: `camera_info` and `stream_stopped` are
+relayed only when they arrive on the registered sender's socket, so a receiver cannot spoof them.
 
 `camera_info` is rendered as a small label overlay on the receiver page.
 
@@ -253,7 +258,12 @@ Test 7 measures the one risk this design cannot eliminate: the stream and the 60
 
 Deferred deliberately, not oversights:
 
-- **`streamBtn` race bug** (found 2026-08-08: the Start Stream button can stay disabled depending on camera-open vs receiver-register ordering). Ports as-is.
+- ~~**`streamBtn` race bug**~~ — **retracted 2026-08-11. This bug does not exist.** The final
+  review checked it and found both orderings already guarded: camera-first at `sender.html:308`
+  (`receiver_ready` re-checks `localStream`) and receiver-first at `:403` (`startCamera` re-checks
+  `receiverReady`). Both guards are present in the Target1.1 original too (lines 203 and 241), so
+  there was never anything to port. The claim came from an unverified 2026-08-08 session note and
+  was repeated here without reading the code.
 - **MJPEG binary-frame relay** in `server.js` — dead code from the Target1.2 path. Ports as-is.
 - **Public STUN servers** (Google/QQ/Xiaomi) in both endpoints — useless on an isolated robot LAN and a source of ICE-gathering delay. Port as-is.
 - **App-side camera selection.** The app cannot request a camera; PC-side only, per D2.
