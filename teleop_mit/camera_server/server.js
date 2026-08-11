@@ -7,14 +7,6 @@ import { WebSocketServer } from 'ws';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-// Optional terminal QR code for the server address.
-let qrcode = null;
-try {
-  qrcode = (await import('qrcode-terminal')).default;
-} catch {
-  // Not installed; the address is still printed as text below.
-}
-
 const PORT = 3000;
 
 // ── Network helpers ───────────────────────────────────────────────────────────
@@ -55,8 +47,11 @@ const httpServer = http.createServer((req, res) => {
     return;
   }
 
-  // Strip any query string, then resolve inside this directory only.
-  const requested = (req.url === '/' ? '/sender.html' : req.url).split('?')[0];
+  // Strip the query string first, then apply the `/` → `/sender.html` default.
+  // The order matters: `/?x=1` must not 404 — the path after stripping is `/`,
+  // which should serve sender.html, not be treated as a literal filename.
+  const stripped = req.url.split('?')[0];
+  const requested = stripped === '/' ? '/sender.html' : stripped;
   const filePath = path.join(__dirname, requested);
   if (!filePath.startsWith(__dirname + path.sep)) {
     res.writeHead(403);
@@ -193,12 +188,8 @@ httpServer.listen(PORT, '0.0.0.0', () => {
       console.log('  -------------------------------------------------');
       console.log(`  Interface:   ${name}`);
       console.log(`  Enter in the app:  IP ${address}   Port ${PORT}`);
-      if (qrcode) {
-        console.log('');
-        qrcode.generate(`ws://${address}:${PORT}`, { small: true });
-      }
-      console.log('');
     }
+    console.log('');
   }
 
   console.log('  The phone must be on the same WiFi network as this PC.');

@@ -386,6 +386,28 @@
       document.getElementById('localVideo').srcObject = localStream;
       document.getElementById('startBtn').disabled = true;
 
+      // Detect physical camera loss (USB unplug, device error). The 'ended'
+      // event fires on the track — localStream remains non-null, so we must
+      // handle it explicitly rather than relying on the null guard elsewhere.
+      //
+      // We also close pc here. WebRTC's ICE and DTLS layers are independent of
+      // media, so pc.connectionState can stay 'connected' indefinitely after the
+      // track dies — the phone would keep showing a frozen frame with no overlay.
+      // Tearing down pc sends stream_stopped to the server (via stopStream's
+      // wsSend), which makes receiver.html show its status overlay, and resets
+      // button states so the operator's only path is "Open camera" rather than
+      // a Stop→StartStreaming cycle that re-offers the same dead track.
+      localStream.getVideoTracks()[0].addEventListener('ended', () => {
+        localStream = null;
+        if (pc) { pc.close(); pc = null; stopStats(); }
+        wsSend({ type: 'stream_stopped' });
+        document.getElementById('startBtn').disabled = false;
+        document.getElementById('streamBtn').disabled = true;
+        document.getElementById('stopBtn').disabled = true;
+        document.getElementById('localVideo').srcObject = null;
+        setStatus('Camera disconnected. Click "Open camera" to reconnect.', 'error');
+      });
+
       // Labels may have been blank until this capture; refresh them now.
       // Read the live track's deviceId BEFORE populateCameras() runs, because
       // populateCameras() calls pickCamera() which resets cameraSelect.value to
@@ -407,6 +429,9 @@
         setStatus('Camera open. Waiting for the phone to connect...', 'waiting');
       }
     } catch (e) {
+      // Re-enable startBtn so the operator can retry. The error message already
+      // implies this — leaving the button disabled would make it a lie.
+      document.getElementById('startBtn').disabled = false;
       setStatus(
         `Could not open the camera (${e.name}). If permission was denied, note ` +
         `that this page must be opened as http://localhost:3000 on this machine.`,
@@ -439,9 +464,17 @@
         localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
         document.getElementById('localVideo').srcObject = localStream;
       } catch (e) {
-        // The stopped track cannot be restarted. Restore all dropdowns to the
-        // previous values so the operator sees an accurate UI, then show a
-        // clear error directing them to click Open camera again.
+        // The stopped track cannot be restarted. Null localStream so the
+        // `if (!localStream)` guard at the top of this function fires correctly
+        // next time — without this, localStream still refers to a stream with a
+        // stopped track, which would pass the guard and re-offer a dead track.
+        localStream = null;
+        // Re-enable startBtn so the operator can actually follow the instruction
+        // in the error message. Without this, the message says "Click Open
+        // camera" but the button is disabled.
+        document.getElementById('startBtn').disabled = false;
+        document.getElementById('streamBtn').disabled = true;
+        // Restore all dropdowns so the UI is consistent with what was open.
         if (previousId) document.getElementById('cameraSelect').value = previousId;
         document.getElementById('resSelect').value = previousRes;
         document.getElementById('fpsSelect').value = previousFps;

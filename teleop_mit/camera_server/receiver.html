@@ -85,6 +85,22 @@
       reconnectTimer = setTimeout(() => { reconnectTimer = null; connectSignaling(); }, 3000);
     }
 
+    // ---- WebSocket safe-send helper ----
+    // Guards on readyState so bare ws.send() cannot throw InvalidStateError
+    // during the reconnect window. The answer send in particular happens after
+    // three awaits — plenty of time for the socket to close on a slow phone.
+    function wsSend(msg) {
+      if (ws && ws.readyState === 1) { ws.send(JSON.stringify(msg)); return true; }
+      return false;
+    }
+
+    // ---- Clear video and overlay helpers ----
+    function clearVideo() {
+      document.getElementById('remoteVideo').srcObject = null;
+      document.getElementById('cameraLabel').textContent = '';
+      document.getElementById('resLabel').textContent = '';
+    }
+
     // ---- WebSocket signaling ----
     // Wrapped in a function so it can be re-invoked on reconnect without
     // reloading the page (mirrors sender.html's connectWS pattern).
@@ -94,14 +110,14 @@
       ws.onopen = () => {
         // Clear any stale camera label from a previous session so it does
         // not misdescribe the new stream before the operator re-sends camera_info.
-        document.getElementById('cameraLabel').textContent = '';
-        document.getElementById('resLabel').textContent = '';
+        clearVideo();
         showStatus('Connected. Waiting for the operator to start streaming...');
-        ws.send(JSON.stringify({ type: 'register', role: 'receiver' }));
+        wsSend({ type: 'register', role: 'receiver' });
       };
 
       ws.onmessage = async ({ data }) => {
-        const msg = JSON.parse(data);
+        let msg;
+        try { msg = JSON.parse(data); } catch { return; }
 
         if (msg.type === 'offer') {
           showStatus('Offer received. Establishing connection...');
@@ -109,7 +125,7 @@
           pc = new RTCPeerConnection(STUN);
           const thisPc = pc;
 
-          // Receive the remote video track
+          // Receive the remote video track.
           thisPc.ontrack = ({ streams }) => {
             if (thisPc !== pc) return;   // stale connection; ignore
             document.getElementById('remoteVideo').srcObject = streams[0];
@@ -122,13 +138,19 @@
           thisPc.onicecandidate = ({ candidate }) => {
             if (thisPc !== pc) return;   // stale connection; ignore
             if (candidate) {
-              ws.send(JSON.stringify({ type: 'ice', target: 'sender', candidate }));
+              // Log dropped candidates so a reconnect-window loss is diagnosable.
+              if (!wsSend({ type: 'ice', target: 'sender', candidate })) {
+                console.warn('[WebRTC] ICE candidate dropped: WebSocket not open');
+              }
             }
           };
 
           thisPc.onconnectionstatechange = () => {
             if (thisPc !== pc) return;   // stale connection; ignore
-            if (thisPc.connectionState === 'disconnected') {
+            if (thisPc.connectionState === 'connected') {
+              // Ensure the status overlay is gone once the media path is live.
+              hideStatus();
+            } else if (thisPc.connectionState === 'disconnected') {
               showStatus('Peer connection lost. Reconnecting...');
             } else if (thisPc.connectionState === 'failed') {
               showStatus('Peer connection failed. Please reload the page.');
@@ -137,10 +159,15 @@
             }
           };
 
-          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-          const answer = await pc.createAnswer();
-          await pc.setLocalDescription(answer);
-          ws.send(JSON.stringify({ type: 'answer', sdp: pc.localDescription }));
+          await thisPc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const answer = await thisPc.createAnswer();
+          await thisPc.setLocalDescription(answer);
+          // If the socket closed during those three awaits, log it — the
+          // operator must restart the stream; there is no silent retry path.
+          if (!wsSend({ type: 'answer', sdp: thisPc.localDescription })) {
+            console.warn('[signaling] Answer could not be sent: WebSocket closed during negotiation');
+            showStatus('Connection lost while establishing link. The operator must restart streaming.');
+          }
 
         } else if (msg.type === 'ice') {
           if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
@@ -155,13 +182,11 @@
 
         } else if (msg.type === 'stream_stopped') {
           showStatus('The operator stopped the stream.');
-          document.getElementById('cameraLabel').textContent = '';
-          document.getElementById('resLabel').textContent = '';
+          clearVideo();
 
         } else if (msg.type === 'sender_disconnected') {
           showStatus('The operator page disconnected. Waiting for it to return...');
-          document.getElementById('cameraLabel').textContent = '';
-          document.getElementById('resLabel').textContent = '';
+          clearVideo();
         }
       };
 
