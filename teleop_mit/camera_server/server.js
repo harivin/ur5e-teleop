@@ -37,7 +37,7 @@ const httpServer = http.createServer((req, res) => {
   // Strip any query string, then resolve inside this directory only.
   const requested = (req.url === '/' ? '/sender.html' : req.url).split('?')[0];
   const filePath = path.join(__dirname, requested);
-  if (!filePath.startsWith(__dirname)) {
+  if (!filePath.startsWith(__dirname + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -126,7 +126,7 @@ wss.on('connection', (ws) => {
 
     // ── Informational, sender to receiver only ───────────────────────────
     if (msg.type === 'camera_info' || msg.type === 'stream_stopped') {
-      safeSend(receiver, msg);
+      if (ws === sender) safeSend(receiver, msg);
       return;
     }
   });
