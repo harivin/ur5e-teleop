@@ -181,15 +181,23 @@ test('switchCamera reports a getUserMedia failure without disturbing the old tra
 });
 ```
 
-- [ ] **Step 5: Run the test to verify it fails**
+- [ ] **Step 5: Install dependencies**
 
 ```bash
-cd teleop_mit/camera_server && npm install && npm test
+cd teleop_mit/camera_server && npm install
 ```
 
-Expected: FAIL — `Cannot find module './camera.js'`. The `npm install` is needed now so later tasks can run the server; the test itself has no dependencies.
+Needed now so Task 3 can run the server. The test itself has no dependencies. This generates `package-lock.json`.
 
-- [ ] **Step 6: Commit**
+- [ ] **Step 6: Run the test to verify it fails**
+
+```bash
+cd teleop_mit/camera_server && npm test
+```
+
+Expected: FAIL — `Cannot find module './camera.js'`.
+
+- [ ] **Step 7: Commit**
 
 ```bash
 git add teleop_mit/camera_server/package.json \
@@ -1119,6 +1127,8 @@ Compilation is verified in Task 7, once the view is actually referenced and adde
 
 Use `Edit`, not `Write` — this file has 451 lines of working teleop logic that must not be disturbed. Nothing is deleted in this task.
 
+**Expected intermediate compile failure.** Step 2 calls `ARViewContainer(session:isHidden:)` before step 3 adds the `isHidden` parameter. The file will not compile between those two steps. This is intentional — they are one logical edit split for reviewability. Apply steps 2 and 3 in order and do not restructure to avoid the gap; the build check is step 6.
+
 - [ ] **Step 1: Add the camera settings keys**
 
 In `ARSessionManager`, after line 28 (`static let controlModes = ...`), add:
@@ -1390,14 +1400,16 @@ grep -rn "[一-龥]" teleop_mit/camera_server/ --exclude-dir=node_modules || ech
 
 Expected: `Clean: no Chinese text`.
 
-Confirm no Python file was touched:
+Confirm no Python file was touched across the whole feature branch:
 
 ```bash
-git diff --stat master~8 -- '*.py' | tail -1 || true
-git diff --name-only master~8 | grep '\.py$' && echo "FAIL: Python files modified" || echo "Clean: no Python changes"
+git diff --name-only $(git merge-base master HEAD) HEAD | grep '\.py$' \
+  && echo "FAIL: Python files modified" \
+  || echo "Clean: no Python changes"
 ```
 
-Expected: `Clean: no Python changes`. Adjust the revision range to cover this feature's commits.
+Expected: `Clean: no Python changes`. Using `merge-base` rather than a fixed
+`HEAD~N` so the range stays correct however many commits the branch ends up with.
 
 Confirm colcon still builds:
 
