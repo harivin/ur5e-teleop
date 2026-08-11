@@ -1,0 +1,15 @@
+{
+  "name": "ur5e-teleop-camera-server",
+  "version": "1.0.0",
+  "description": "WebRTC signaling server streaming a robot PC camera to the teleoperation app",
+  "type": "module",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "ws": "^8.20.0"
+  }
+}
