@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Camera Receiver</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { height: 100%; overflow: hidden; background: #000; }
+    body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+
+    #remoteVideo {
+      position: fixed; inset: 0;
+      width: 100%; height: 100%;
+      object-fit: contain;
+      background: #000;
+    }
+
+    /*
+     * Camera label overlay: shown because sessions are sometimes two-person —
+     * one operator at the robot PC picking the camera, another holding the
+     * phone — so the phone holder must be told when the camera changes, or
+     * their view changes with no explanation.
+     */
+    #overlay {
+      position: fixed; top: 0; left: 0; right: 0;
+      padding: max(8px, env(safe-area-inset-top)) 12px 8px;
+      background: linear-gradient(to bottom, rgba(0,0,0,0.6), transparent);
+      color: #fff; font-size: 0.8rem;
+      pointer-events: none;
+      display: flex; justify-content: space-between; gap: 8px;
+    }
+    #cameraLabel { font-weight: 600; }
+    #resLabel { color: #9cf; }
+
+    #status {
+      position: fixed; inset: 0;
+      display: flex; align-items: center; justify-content: center;
+      text-align: center; padding: 24px;
+      color: #ccc; font-size: 0.95rem; line-height: 1.5;
+      background: #000;
+    }
+    #status.hidden { display: none; }
+  </style>
+</head>
+<body>
+  <!-- playsinline and muted are both required for reliable autoplay in a WKWebView.
+       controls is deliberately absent — the app supplies its own UI. -->
+  <video id="remoteVideo" autoplay playsinline muted></video>
+  <div id="overlay">
+    <span id="cameraLabel"></span>
+    <span id="resLabel"></span>
+  </div>
+  <div id="status">Connecting to the camera server...</div>
+
+  <script>
+    const STUN = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+      ]
+    };
+    let pc = null;
+
+    // ---- Status helpers ----
+    // showStatus covers the video when there is nothing to play;
+    // hideStatus gets out of the way once video is flowing.
+    function showStatus(text) {
+      const el = document.getElementById('status');
+      el.textContent = text;
+      el.classList.remove('hidden');
+    }
+
+    function hideStatus() {
+      document.getElementById('status').classList.add('hidden');
+    }
+
+    // ---- WebSocket signaling ----
+    const ws = new WebSocket(`ws://${location.host}`);
+
+    ws.onopen = () => {
+      showStatus('Connected. Waiting for the operator to start streaming...');
+      ws.send(JSON.stringify({ type: 'register', role: 'receiver' }));
+    };
+
+    ws.onmessage = async ({ data }) => {
+      const msg = JSON.parse(data);
+
+      if (msg.type === 'offer') {
+        showStatus('Offer received. Establishing connection...');
+        pc = new RTCPeerConnection(STUN);
+
+        // Receive the remote video track
+        pc.ontrack = ({ streams }) => {
+          document.getElementById('remoteVideo').srcObject = streams[0];
+          hideStatus();
+        };
+
+        // Forward ICE candidates to the sender
+        pc.onicecandidate = ({ candidate }) => {
+          if (candidate) {
+            ws.send(JSON.stringify({ type: 'ice', target: 'sender', candidate }));
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'disconnected') {
+            showStatus('Peer connection lost. Reconnecting...');
+          } else if (pc.connectionState === 'failed') {
+            showStatus('Peer connection failed. Please reload the page.');
+          } else if (pc.connectionState === 'closed') {
+            showStatus('Peer connection closed.');
+          }
+        };
+
+        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: 'answer', sdp: pc.localDescription }));
+
+      } else if (msg.type === 'ice') {
+        if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+
+      } else if (msg.type === 'camera_info') {
+        // Shown because sessions are sometimes two-person: the phone holder cannot
+        // see the operator page, so a mid-task camera switch would otherwise change
+        // their view with no explanation.
+        document.getElementById('cameraLabel').textContent = msg.label || '';
+        document.getElementById('resLabel').textContent =
+          msg.width && msg.height ? `${msg.width}x${msg.height}` : '';
+
+      } else if (msg.type === 'stream_stopped') {
+        showStatus('The operator stopped the stream.');
+        document.getElementById('cameraLabel').textContent = '';
+        document.getElementById('resLabel').textContent = '';
+
+      } else if (msg.type === 'sender_disconnected') {
+        showStatus('The operator page disconnected. Waiting for it to return...');
+        document.getElementById('cameraLabel').textContent = '';
+        document.getElementById('resLabel').textContent = '';
+      }
+    };
+
+    ws.onerror = () => showStatus('Cannot reach the server. Check that the IP address is correct.');
+    ws.onclose = () => showStatus('Connection to the signaling server closed.');
+  </script>
+</body>
+</html>
