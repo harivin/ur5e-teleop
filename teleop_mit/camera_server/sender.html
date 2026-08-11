@@ -379,6 +379,40 @@
     });
   }
 
+  // ── Camera loss detection ─────────────────────────────────────────────────
+  // Extracted into named functions so every track — initial, and every switched
+  // track — can be watched identically, surviving any number of switches.
+  function handleCameraLost() {
+    localStream = null;
+    if (pc) { pc.close(); pc = null; stopStats(); }
+    // Notify the receiver. WebRTC ICE/DTLS stays 'connected' after a track
+    // dies, so the phone's overlay would remain hidden without this signal.
+    wsSend({ type: 'stream_stopped' });
+    document.getElementById('startBtn').disabled = false;
+    document.getElementById('streamBtn').disabled = true;
+    document.getElementById('stopBtn').disabled = true;
+    document.getElementById('localVideo').srcObject = null;
+    setStatus('Camera disconnected. Click "Open camera" to reconnect.', 'error');
+  }
+
+  function watchTrack(track) {
+    track.addEventListener('ended', () => {
+      // Deliberate track stops (camera switch, resolution change) replace
+      // localStream before or right after stopping the old track. The microtask
+      // that reassigns localStream drains before the 'ended' task fires in the
+      // streaming path — so by the time this callback runs, localStream already
+      // points at the new track and the identity check correctly skips it.
+      //
+      // For the non-streaming (!pc) path localStream is nulled BEFORE stop() is
+      // called, so the `localStream &&` short-circuit handles that window too.
+      // No in-flight flag is needed because both paths pre-clear the reference
+      // before the 'ended' task can run.
+      const current = localStream && localStream.getVideoTracks()[0];
+      if (current !== track) return; // deliberate stop — not a hardware failure
+      handleCameraLost();
+    });
+  }
+
   // ── Camera open ───────────────────────────────────────────────────────────
   async function startCamera() {
     try {
@@ -386,27 +420,7 @@
       document.getElementById('localVideo').srcObject = localStream;
       document.getElementById('startBtn').disabled = true;
 
-      // Detect physical camera loss (USB unplug, device error). The 'ended'
-      // event fires on the track — localStream remains non-null, so we must
-      // handle it explicitly rather than relying on the null guard elsewhere.
-      //
-      // We also close pc here. WebRTC's ICE and DTLS layers are independent of
-      // media, so pc.connectionState can stay 'connected' indefinitely after the
-      // track dies — the phone would keep showing a frozen frame with no overlay.
-      // Tearing down pc sends stream_stopped to the server (via stopStream's
-      // wsSend), which makes receiver.html show its status overlay, and resets
-      // button states so the operator's only path is "Open camera" rather than
-      // a Stop→StartStreaming cycle that re-offers the same dead track.
-      localStream.getVideoTracks()[0].addEventListener('ended', () => {
-        localStream = null;
-        if (pc) { pc.close(); pc = null; stopStats(); }
-        wsSend({ type: 'stream_stopped' });
-        document.getElementById('startBtn').disabled = false;
-        document.getElementById('streamBtn').disabled = true;
-        document.getElementById('stopBtn').disabled = true;
-        document.getElementById('localVideo').srcObject = null;
-        setStatus('Camera disconnected. Click "Open camera" to reconnect.', 'error');
-      });
+      watchTrack(localStream.getVideoTracks()[0]);
 
       // Labels may have been blank until this capture; refresh them now.
       // Read the live track's deviceId BEFORE populateCameras() runs, because
@@ -459,10 +473,16 @@
 
     // Not streaming yet: just reopen locally, no peer connection involved.
     if (!pc) {
+      // Null localStream before stopping the old track. The 'ended' handler's
+      // identity check tests `localStream.getVideoTracks()[0] !== track`, but
+      // during the getUserMedia await localStream still holds the old stream —
+      // nulling it first makes the identity check correctly skip that window.
+      localStream = null;
       oldTrack.stop();
       try {
         localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
         document.getElementById('localVideo').srcObject = localStream;
+        watchTrack(localStream.getVideoTracks()[0]);
       } catch (e) {
         // The stopped track cannot be restarted. Null localStream so the
         // `if (!localStream)` guard at the top of this function fires correctly
@@ -498,6 +518,7 @@
     if (result.ok) {
       localStream = new MediaStream([result.track]);
       document.getElementById('localVideo').srcObject = localStream;
+      watchTrack(result.track);
       const devices = await navigator.mediaDevices.enumerateDevices();
       const active = devices.find((d) => d.deviceId === newId);
       if (active) saveCamera(active);
