@@ -1251,7 +1251,11 @@ struct ContentView: View {
                         Image(systemName: showCamera
                               ? "video.fill" : "video.slash.fill")
                             .font(.title2)
-                            .padding(.vertical)
+                            // Full padding, matching the gear button: vertical-only
+                            // leaves a ~22pt horizontal hit target, under the 44pt
+                            // guideline, and two adjacent buttons with different hit
+                            // areas invite mis-taps during teleoperation.
+                            .padding()
                             .foregroundColor(showCamera ? .green : .white)
                     }
                     Button(action: { showSettings = true }) {
