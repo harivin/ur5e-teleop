@@ -85,20 +85,23 @@ private struct WebView: UIViewRepresentable {
         webView.backgroundColor = .black
         webView.scrollView.isScrollEnabled = false
         webView.load(URLRequest(url: url))
+        context.coordinator.lastLoadedURL = url
         return webView
     }
 
     func updateUIView(_ webView: WKWebView, context: Context) {
-        // reloadToken changes only when the user taps Retry.
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
-            webView.load(URLRequest(url: url))
-        }
+        let tokenChanged = context.coordinator.lastReloadToken != reloadToken
+        let urlChanged = context.coordinator.lastLoadedURL != url
+        guard tokenChanged || urlChanged else { return }
+        context.coordinator.lastReloadToken = reloadToken
+        context.coordinator.lastLoadedURL = url
+        webView.load(URLRequest(url: url))
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         @Binding var loadFailed: Bool
         var lastReloadToken = 0
+        var lastLoadedURL: URL?
 
         init(loadFailed: Binding<Bool>) {
             _loadFailed = loadFailed
