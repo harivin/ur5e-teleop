@@ -26,6 +26,17 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     static let controlModeKey = "control_mode"
     static let defaultControlMode = "Intermediate"
     static let controlModes = ["Beginner", "Intermediate", "Expert", "Pro"]
+    static let cameraPortKey = "camera_port"
+    static let defaultCameraPort = 3000
+    static let cameraEnabledKey = "camera_enabled"
+
+    var cameraPort: Int {
+        get {
+            let stored = UserDefaults.standard.integer(forKey: Self.cameraPortKey)
+            return stored > 0 ? stored : Self.defaultCameraPort
+        }
+        set { UserDefaults.standard.set(newValue, forKey: Self.cameraPortKey) }
+    }
 
     var robotIP: String {
         get { UserDefaults.standard.string(forKey: Self.ipKey) ?? Self.defaultIP }
@@ -202,6 +213,7 @@ struct SettingsSheet: View {
     @Environment(\.dismiss) var dismiss
     @State private var ipInput: String = ""
     @State private var controlModeInput: String = ARSessionManager.defaultControlMode
+    @State private var cameraPortInput: String = ""
 
     var body: some View {
         NavigationView {
@@ -235,6 +247,19 @@ struct SettingsSheet: View {
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
+                Section(header: Text("Camera Server")) {
+                    HStack {
+                        Text("Host")
+                        Spacer()
+                        Text(arSessionManager.robotIP)
+                            .foregroundColor(.secondary)
+                    }
+                    TextField("Port, e.g. 3000", text: $cameraPortInput)
+                        .keyboardType(.numberPad)
+                    Text("The camera server runs on the robot PC at the same IP address as the robot.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
                 Section(header: Text("Permissions")) {
                     Button("Request Local Network Permission") {
                         guard let url = URL(string: "http://\(arSessionManager.robotIP)") else { return }
@@ -257,6 +282,10 @@ struct SettingsSheet: View {
                         arSessionManager.initializeSocket()
                     }
                     arSessionManager.setControlMode(controlModeInput)
+                    if let port = Int(cameraPortInput.trimmingCharacters(in: .whitespaces)),
+                       port > 0, port < 65536 {
+                        arSessionManager.cameraPort = port
+                    }
                     dismiss()
                 }
             )
@@ -264,6 +293,7 @@ struct SettingsSheet: View {
         .onAppear {
             ipInput = arSessionManager.robotIP
             controlModeInput = arSessionManager.controlMode
+            cameraPortInput = String(arSessionManager.cameraPort)
         }
     }
 }
@@ -271,16 +301,39 @@ struct SettingsSheet: View {
 struct ContentView: View {
     @StateObject private var arSessionManager = ARSessionManager()
     @State private var showSettings = false
+    @State private var showCamera = UserDefaults.standard.bool(
+        forKey: ARSessionManager.cameraEnabledKey)
 
     var body: some View {
         ZStack {
-            ARViewContainer(session: arSessionManager.session)
+            ARViewContainer(session: arSessionManager.session, isHidden: showCamera)
                 .edgesIgnoringSafeArea(.all)
+
+            // Instantiated only when enabled, so a device that never turns the
+            // camera on never opens a web view or retries against a server
+            // that was never started.
+            if showCamera {
+                RobotCameraView(host: arSessionManager.robotIP,
+                                port: arSessionManager.cameraPort)
+                    .edgesIgnoringSafeArea(.all)
+            }
+
             VStack {
                 HStack {
                     ExperimentButton()
                         .padding(.leading)
                     Spacer()
+                    Button(action: {
+                        showCamera.toggle()
+                        UserDefaults.standard.set(
+                            showCamera, forKey: ARSessionManager.cameraEnabledKey)
+                    }) {
+                        Image(systemName: showCamera
+                              ? "video.fill" : "video.slash.fill")
+                            .font(.title2)
+                            .padding(.vertical)
+                            .foregroundColor(showCamera ? .green : .white)
+                    }
                     Button(action: { showSettings = true }) {
                         Image(systemName: "gearshape.fill")
                             .font(.title2)
@@ -305,6 +358,7 @@ struct ContentView: View {
 
 struct ARViewContainer: UIViewRepresentable {
     let session: ARSession
+    var isHidden: Bool = false
 
     func makeUIView(context: Context) -> ARSCNView {
         let view = ARSCNView()
@@ -312,7 +366,12 @@ struct ARViewContainer: UIViewRepresentable {
         return view
     }
 
-    func updateUIView(_ uiView: ARSCNView, context: Context) {}
+    // Hidden rather than removed: the ARSession must keep running so pose
+    // packets continue, but a covered view should not waste GPU drawing frames
+    // nobody sees.
+    func updateUIView(_ uiView: ARSCNView, context: Context) {
+        uiView.isHidden = isHidden
+    }
 }
 
 struct ExperimentButton: View {
