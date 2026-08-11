@@ -68,7 +68,7 @@
       min-height: 1.2em; text-align: center;
     }
 
-    #qrSection {
+    #addressPanel {
       display: flex; flex-direction: column; align-items: center;
       gap: 10px; padding: 20px 28px;
       background: #0f3460;
@@ -76,11 +76,16 @@
       border: 1px solid rgba(0,212,255,0.2);
       min-width: 240px;
     }
-    #qrSection h3 { color: #00d4ff; font-size: 0.95rem; font-weight: 600; }
-    #qrSection p  { font-size: 0.78rem; color: #aaa; text-align: center; max-width: 190px; }
-    #qrCanvas { border-radius: 8px; background: #fff; padding: 8px; }
-    #qrUrl { font-size: 0.72rem; word-break: break-all; color: #7af; max-width: 180px; text-align: center; }
-    #qrAlternates { font-size: 0.72rem; color: #aaa; text-align: center; max-width: 190px; line-height: 1.5; }
+    #addressPanel h3 { color: #00d4ff; font-size: 0.95rem; font-weight: 600; }
+    #addressPanel p  { font-size: 0.78rem; color: #aaa; text-align: center; max-width: 210px; }
+    /* Primary address is shown at a comfortable reading size — the operator
+       types it into the phone by eye, so caption size is too small. */
+    #primaryAddr {
+      font-size: 1.1rem; font-weight: 600; font-family: monospace;
+      color: #7af; word-break: break-all; text-align: center;
+      user-select: all; max-width: 210px;
+    }
+    #altAddrs { font-size: 0.72rem; color: #aaa; text-align: center; max-width: 210px; line-height: 1.5; }
 
     .layout {
       display: flex;
@@ -138,53 +143,23 @@
       <div id="stats"></div>
     </div>
 
-    <div id="qrSection">
+    <div id="addressPanel">
       <h3>App connection info</h3>
-      <canvas id="qrCanvas" width="160" height="160"></canvas>
-      <p id="qrUrl"></p>
+      <p id="primaryAddr">Loading...</p>
       <p>In the CamView App,<br>enter the IP above and port <b>3000</b></p>
-      <p id="qrAlternates"></p>
+      <p id="altAddrs"></p>
     </div>
   </div>
 
-  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"
-          onerror="console.warn('QR lib not loaded')"></script>
   <script type="module">
   import { pickCamera, switchCamera } from './camera.js';
 
-  // ── QR code ───────────────────────────────────────────────────────────────
-  function drawQR(url) {
-    document.getElementById('qrUrl').textContent = url;
-    try {
-      if (typeof qrcode === 'undefined') {
-        const canvas = document.getElementById('qrCanvas');
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 160, 160);
-        ctx.fillStyle = '#333'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
-        ctx.fillText('Server address:', 80, 65);
-        ctx.fillText(url, 80, 85);
-        return;
-      }
-      const qr = qrcode(0, 'M');
-      qr.addData(url); qr.make();
-      const canvas = document.getElementById('qrCanvas');
-      const cellSize = Math.floor(144 / qr.getModuleCount());
-      canvas.width = canvas.height = cellSize * qr.getModuleCount() + 16;
-      const ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.fillStyle = '#000';
-      for (let r = 0; r < qr.getModuleCount(); r++)
-        for (let c = 0; c < qr.getModuleCount(); c++)
-          if (qr.isDark(r, c))
-            ctx.fillRect(c * cellSize + 8, r * cellSize + 8, cellSize, cellSize);
-    } catch(e) { console.warn('QR error:', e); }
-  }
-
-  // Fetch LAN addresses from the server. location.hostname is always "localhost"
-  // (camera capture requires a secure context), so we cannot use it to populate
-  // the panel the operator hands to the phone operator. The real LAN addresses
-  // come from /status instead.
-  async function initQRPanel() {
+  // ── Address panel ─────────────────────────────────────────────────────────
+  // Fetches LAN addresses from /status and populates the address panel.
+  // location.hostname is always "localhost" on this page (camera capture
+  // requires a secure context, so the operator opens it as localhost), so the
+  // real LAN addresses must come from the server instead.
+  async function initAddressPanel() {
     try {
       const res = await fetch('/status');
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -193,31 +168,30 @@
       const port = json.port || location.port || 3000;
 
       if (addrs.length === 0) {
-        document.getElementById('qrUrl').textContent =
+        document.getElementById('primaryAddr').textContent =
           'No LAN address found — check the server terminal output.';
         return;
       }
 
-      // Draw QR and primary address from the first interface.
-      const primary = `${addrs[0].address}:${port}`;
-      drawQR(primary);
+      // Primary address shown large so the operator can read and type it.
+      document.getElementById('primaryAddr').textContent =
+        `${addrs[0].address}:${port}`;
 
       // If there are additional interfaces (VPN tunnels etc.), list them as
       // text so the operator can pick the right one rather than silently using
       // the first.
       if (addrs.length > 1) {
-        const altEl = document.getElementById('qrAlternates');
-        altEl.textContent =
+        document.getElementById('altAddrs').textContent =
           'Also available on: ' +
           addrs.slice(1).map((a) => `${a.address} (${a.name})`).join(', ');
       }
     } catch (e) {
-      document.getElementById('qrUrl').textContent =
+      document.getElementById('primaryAddr').textContent =
         'Could not fetch address — check server terminal output.';
-      console.warn('[QR] /status fetch failed:', e);
+      console.warn('[address panel] /status fetch failed:', e);
     }
   }
-  initQRPanel();
+  initAddressPanel();
 
   // ── Camera storage ────────────────────────────────────────────────────────
   const CAMERA_STORAGE_KEY = 'ur5e_camera_choice';
