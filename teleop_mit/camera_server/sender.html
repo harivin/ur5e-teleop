@@ -350,11 +350,18 @@
       document.getElementById('startBtn').disabled = true;
 
       // Labels may have been blank until this capture; refresh them now.
+      // Read the live track's deviceId BEFORE populateCameras() runs, because
+      // populateCameras() calls pickCamera() which resets cameraSelect.value to
+      // the previously-saved camera — reading the dropdown afterwards would save
+      // the wrong device.
+      const activeId = localStream.getVideoTracks()[0].getSettings().deviceId;
       await populateCameras();
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const active = devices.find(
-        (d) => d.deviceId === document.getElementById('cameraSelect').value);
-      if (active) saveCamera(active);
+      if (activeId) {
+        document.getElementById('cameraSelect').value = activeId;
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const active = devices.find((d) => d.deviceId === activeId);
+        if (active) saveCamera(active);
+      }
 
       if (receiverReady) {
         document.getElementById('streamBtn').disabled = false;
@@ -381,11 +388,30 @@
     const previousId = oldTrack.getSettings().deviceId;
     const newId = document.getElementById('cameraSelect').value;
 
+    // Capture all three select values before doing anything so we can restore
+    // all three on failure — not just the camera dropdown. Without this,
+    // resSelect and fpsSelect would show the failed value while the stream
+    // is still running at the old settings.
+    const previousRes = document.getElementById('resSelect').value;
+    const previousFps = document.getElementById('fpsSelect').value;
+
     // Not streaming yet: just reopen locally, no peer connection involved.
     if (!pc) {
       oldTrack.stop();
-      localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
-      document.getElementById('localVideo').srcObject = localStream;
+      try {
+        localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
+        document.getElementById('localVideo').srcObject = localStream;
+      } catch (e) {
+        // The stopped track cannot be restarted. Restore all dropdowns to the
+        // previous values so the operator sees an accurate UI, then show a
+        // clear error directing them to click Open camera again.
+        if (previousId) document.getElementById('cameraSelect').value = previousId;
+        document.getElementById('resSelect').value = previousRes;
+        document.getElementById('fpsSelect').value = previousFps;
+        setStatus(
+          `Could not reopen camera (${e.name}). Click "Open camera" to try again.`,
+          'error');
+      }
       return;
     }
 
@@ -408,9 +434,11 @@
       sendCameraInfo();
       setStatus('Streaming (camera switched).', 'connected');
     } else {
-      // The old track is still streaming; put the dropdown back so it reflects
-      // what the viewer is actually seeing.
+      // The old track is still streaming; restore all three dropdowns so the
+      // operator sees values that reflect what is actually being transmitted.
       if (previousId) document.getElementById('cameraSelect').value = previousId;
+      document.getElementById('resSelect').value = previousRes;
+      document.getElementById('fpsSelect').value = previousFps;
       setStatus(`Could not switch camera: ${result.error.message}`, 'error');
     }
   }
