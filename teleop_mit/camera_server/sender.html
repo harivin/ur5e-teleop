@@ -80,6 +80,7 @@
     #qrSection p  { font-size: 0.78rem; color: #aaa; text-align: center; max-width: 190px; }
     #qrCanvas { border-radius: 8px; background: #fff; padding: 8px; }
     #qrUrl { font-size: 0.72rem; word-break: break-all; color: #7af; max-width: 180px; text-align: center; }
+    #qrAlternates { font-size: 0.72rem; color: #aaa; text-align: center; max-width: 190px; line-height: 1.5; }
 
     .layout {
       display: flex;
@@ -142,6 +143,7 @@
       <canvas id="qrCanvas" width="160" height="160"></canvas>
       <p id="qrUrl"></p>
       <p>In the CamView App,<br>enter the IP above and port <b>3000</b></p>
+      <p id="qrAlternates"></p>
     </div>
   </div>
 
@@ -178,7 +180,44 @@
     } catch(e) { console.warn('QR error:', e); }
   }
 
-  drawQR(`${location.hostname}:${location.port}`);
+  // Fetch LAN addresses from the server. location.hostname is always "localhost"
+  // (camera capture requires a secure context), so we cannot use it to populate
+  // the panel the operator hands to the phone operator. The real LAN addresses
+  // come from /status instead.
+  async function initQRPanel() {
+    try {
+      const res = await fetch('/status');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = await res.json();
+      const addrs = json.addresses || [];
+      const port = json.port || location.port || 3000;
+
+      if (addrs.length === 0) {
+        document.getElementById('qrUrl').textContent =
+          'No LAN address found — check the server terminal output.';
+        return;
+      }
+
+      // Draw QR and primary address from the first interface.
+      const primary = `${addrs[0].address}:${port}`;
+      drawQR(primary);
+
+      // If there are additional interfaces (VPN tunnels etc.), list them as
+      // text so the operator can pick the right one rather than silently using
+      // the first.
+      if (addrs.length > 1) {
+        const altEl = document.getElementById('qrAlternates');
+        altEl.textContent =
+          'Also available on: ' +
+          addrs.slice(1).map((a) => `${a.address} (${a.name})`).join(', ');
+      }
+    } catch (e) {
+      document.getElementById('qrUrl').textContent =
+        'Could not fetch address — check server terminal output.';
+      console.warn('[QR] /status fetch failed:', e);
+    }
+  }
+  initQRPanel();
 
   // ── Camera storage ────────────────────────────────────────────────────────
   const CAMERA_STORAGE_KEY = 'ur5e_camera_choice';
@@ -251,6 +290,16 @@
 
   populateCameras();
 
+  // ── WebSocket safe-send helper ────────────────────────────────────────────
+  // Routes all outgoing messages through a readyState guard. Without this,
+  // bare ws.send() throws InvalidStateError during the 3-second reconnect
+  // window (e.g. inside onicecandidate), and ws?.send() still throws on a
+  // CLOSED socket because ws is never nulled on close.
+  function wsSend(msg) {
+    if (ws && ws.readyState === 1) { ws.send(JSON.stringify(msg)); return true; }
+    return false;
+  }
+
   // ── WebSocket signaling ───────────────────────────────────────────────────
   const STUN = {
     iceServers: [
@@ -272,7 +321,7 @@
 
     ws.onopen = () => {
       setStatus('Connected to server. Waiting for phone...', 'waiting');
-      ws.send(JSON.stringify({ type: 'register', role: 'sender' }));
+      wsSend({ type: 'register', role: 'sender' });
     };
 
     ws.onmessage = async ({ data }) => {
@@ -294,6 +343,20 @@
         if (pc && msg.candidate) {
           await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
         }
+
+      } else if (msg.type === 'receiver_disconnected') {
+        // Phone left. Reset state so the operator can try again when it returns.
+        receiverReady = false;
+        document.getElementById('streamBtn').disabled = true;
+        // If we were streaming, the connection is already broken; clean up so
+        // button states remain self-consistent (no enabled stopBtn with nothing
+        // actually streaming on the other end).
+        if (pc) {
+          pc.close(); pc = null;
+          stopStats();
+          document.getElementById('stopBtn').disabled = true;
+        }
+        setStatus('Phone disconnected. Waiting for it to reconnect...', 'waiting');
 
       } else if (msg.type === 'sender_disconnected') {
         // Server notification of sender disconnect (not expected here; ignore).
@@ -334,12 +397,12 @@
   function sendCameraInfo() {
     if (!localStream) return;
     const settings = localStream.getVideoTracks()[0].getSettings();
-    ws?.send(JSON.stringify({
+    wsSend({
       type: 'camera_info',
       label: activeCameraLabel(),
       width: settings.width,
       height: settings.height,
-    }));
+    });
   }
 
   // ── Camera open ───────────────────────────────────────────────────────────
@@ -462,7 +525,10 @@
     // Forward local ICE candidates to receiver.
     pc.onicecandidate = ({ candidate }) => {
       if (candidate) {
-        ws.send(JSON.stringify({ type: 'ice', target: 'receiver', candidate }));
+        // Log dropped candidates so a reconnect-window ICE failure is diagnosable.
+        if (!wsSend({ type: 'ice', target: 'receiver', candidate })) {
+          console.warn('[WebRTC] ICE candidate dropped: WebSocket not open');
+        }
       }
     };
 
@@ -489,7 +555,7 @@
       offerToReceiveAudio: false,
     });
     await pc.setLocalDescription(offer);
-    ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription }));
+    wsSend({ type: 'offer', sdp: pc.localDescription });
 
     document.getElementById('streamBtn').disabled = true;
     document.getElementById('stopBtn').disabled = false;
@@ -499,7 +565,7 @@
   function stopStream() {
     if (pc) { pc.close(); pc = null; }
     stopStats();
-    ws?.send(JSON.stringify({ type: 'stream_stopped' }));
+    wsSend({ type: 'stream_stopped' });
     document.getElementById('stopBtn').disabled = true;
     document.getElementById('streamBtn').disabled = false;
     setStatus('Streaming stopped.', 'waiting');

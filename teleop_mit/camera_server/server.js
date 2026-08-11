@@ -17,6 +17,22 @@ try {
 
 const PORT = 3000;
 
+// ── Network helpers ───────────────────────────────────────────────────────────
+// Returns all non-loopback IPv4 addresses. Used by both the startup banner and
+// the /status response so the two cannot drift apart.
+function lanAddresses() {
+  const nets = networkInterfaces();
+  const result = [];
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name]) {
+      if (net.family === 'IPv4' && !net.internal) {
+        result.push({ name, address: net.address });
+      }
+    }
+  }
+  return result;
+}
+
 // ── Static file serving ──────────────────────────────────────────────────────
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -30,7 +46,12 @@ const httpServer = http.createServer((req, res) => {
       'Content-Type': 'application/json',
       'Access-Control-Allow-Origin': '*',
     });
-    res.end(JSON.stringify({ status: 'ok', version: '1.0-ur5e' }));
+    res.end(JSON.stringify({
+      status: 'ok',
+      version: '1.0-ur5e',
+      addresses: lanAddresses(),
+      port: PORT,
+    }));
     return;
   }
 
@@ -91,6 +112,12 @@ wss.on('connection', (ws) => {
             type: 'error',
             message: 'A sender is already connected. Close the other operator page first.',
           });
+          // Close the rejected socket so its ws.onclose reconnect path fires
+          // automatically. Without this the page sits idle forever — it only
+          // sends register from ws.onopen, which never fires again on an open
+          // socket, so even after the first sender leaves this page can never
+          // register without a manual reload.
+          setTimeout(() => ws.close(), 100);
           return;
         }
         sender = ws;
@@ -140,6 +167,7 @@ wss.on('connection', (ws) => {
     if (ws === receiver) {
       receiver = null;
       console.log('[signaling] Receiver disconnected');
+      safeSend(sender, { type: 'receiver_disconnected' });
     }
   });
 
@@ -148,15 +176,7 @@ wss.on('connection', (ws) => {
 
 // ── Startup ──────────────────────────────────────────────────────────────────
 httpServer.listen(PORT, '0.0.0.0', () => {
-  const nets = networkInterfaces();
-  const localIPs = [];
-  for (const name of Object.keys(nets)) {
-    for (const net of nets[name]) {
-      if (net.family === 'IPv4' && !net.internal) {
-        localIPs.push({ name, address: net.address });
-      }
-    }
-  }
+  const localIPs = lanAddresses();
 
   console.log('\n=================================================');
   console.log('  UR5e Teleop Camera Server');
