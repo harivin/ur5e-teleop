@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>CamView — Operator Sender (WebRTC)</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: #1a1a2e;
+      color: #eee;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 32px 20px;
+      gap: 20px;
+    }
+    h2 { color: #00d4ff; font-size: 1.4rem; letter-spacing: 0.5px; }
+
+    #statusBar {
+      padding: 10px 24px;
+      border-radius: 24px;
+      background: #0f3460;
+      min-width: 320px;
+      text-align: center;
+      font-size: 0.95rem;
+      transition: background 0.3s;
+    }
+    #statusBar.connected { background: #155724; color: #d4edda; }
+    #statusBar.waiting   { background: #7a5500; color: #ffe7a0; }
+    #statusBar.error     { background: #6b1a1a; color: #ffcdd2; }
+
+    video {
+      width: 640px; max-width: 100%;
+      border-radius: 14px;
+      background: #000;
+      aspect-ratio: 16/9;
+      object-fit: cover;
+    }
+
+    .btn-row { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+    button {
+      padding: 10px 28px;
+      border: none; border-radius: 10px;
+      background: #00d4ff; color: #000;
+      font-size: 15px; font-weight: 600;
+      cursor: pointer; transition: opacity 0.2s;
+    }
+    button:hover:not(:disabled) { opacity: 0.85; }
+    button:disabled { background: #444; color: #888; cursor: default; }
+    button.danger { background: #e53935; color: #fff; }
+    button.small { padding: 4px 12px; font-size: 0.82rem; }
+
+    .controls-row {
+      display: flex; gap: 16px; align-items: center;
+      flex-wrap: wrap; justify-content: center;
+      font-size: 0.88rem; color: #aaa;
+    }
+    .controls-row label { display: flex; align-items: center; gap: 6px; }
+    .controls-row select {
+      background: #0f3460; color: #eee; border: 1px solid #00d4ff44;
+      border-radius: 6px; padding: 3px 8px; font-size: 0.88rem;
+    }
+
+    #stats {
+      font-size: 0.8rem; color: #00d4ff99;
+      min-height: 1.2em; text-align: center;
+    }
+
+    #qrSection {
+      display: flex; flex-direction: column; align-items: center;
+      gap: 10px; padding: 20px 28px;
+      background: #0f3460;
+      border-radius: 16px;
+      border: 1px solid rgba(0,212,255,0.2);
+      min-width: 240px;
+    }
+    #qrSection h3 { color: #00d4ff; font-size: 0.95rem; font-weight: 600; }
+    #qrSection p  { font-size: 0.78rem; color: #aaa; text-align: center; max-width: 190px; }
+    #qrCanvas { border-radius: 8px; background: #fff; padding: 8px; }
+    #qrUrl { font-size: 0.72rem; word-break: break-all; color: #7af; max-width: 180px; text-align: center; }
+
+    .layout {
+      display: flex;
+      gap: 28px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      justify-content: center;
+      width: 100%;
+      max-width: 760px;
+    }
+    .main-col { display: flex; flex-direction: column; gap: 14px; align-items: center; flex: 1; min-width: 280px; }
+  </style>
+</head>
+<body>
+  <h2>CamView &mdash; Operator Camera Sender (WebRTC)</h2>
+  <div id="statusBar">Connecting to server...</div>
+
+  <div class="layout">
+    <div class="main-col">
+      <video id="localVideo" autoplay muted playsinline></video>
+
+      <div class="controls-row">
+        <label>
+          Camera
+          <select id="cameraSelect">
+            <option value="">Detecting...</option>
+          </select>
+        </label>
+        <button id="detectBtn" class="small" onclick="detectCameras()">Detect cameras</button>
+
+        <label>
+          Resolution
+          <select id="resSelect">
+            <option value="1280x720">720p</option>
+            <option value="1920x1080">1080p</option>
+            <option value="640x480">480p (fastest)</option>
+          </select>
+        </label>
+        <label>
+          Frame rate
+          <select id="fpsSelect">
+            <option value="30">30 fps</option>
+            <option value="60">60 fps</option>
+            <option value="15">15 fps</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="btn-row">
+        <button id="startBtn" onclick="startCamera()">Open camera</button>
+        <button id="streamBtn" onclick="startStream()" disabled>Start streaming</button>
+        <button id="stopBtn" class="danger" onclick="stopStream()" disabled>Stop streaming</button>
+      </div>
+
+      <div id="stats"></div>
+    </div>
+
+    <div id="qrSection">
+      <h3>App connection info</h3>
+      <canvas id="qrCanvas" width="160" height="160"></canvas>
+      <p id="qrUrl"></p>
+      <p>In the CamView App,<br>enter the IP above and port <b>3000</b></p>
+    </div>
+  </div>
+
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"
+          onerror="console.warn('QR lib not loaded')"></script>
+  <script type="module">
+  import { pickCamera, switchCamera } from './camera.js';
+
+  // ── QR code ───────────────────────────────────────────────────────────────
+  function drawQR(url) {
+    document.getElementById('qrUrl').textContent = url;
+    try {
+      if (typeof qrcode === 'undefined') {
+        const canvas = document.getElementById('qrCanvas');
+        const ctx = canvas.getContext('2d');
+        ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, 160, 160);
+        ctx.fillStyle = '#333'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+        ctx.fillText('Server address:', 80, 65);
+        ctx.fillText(url, 80, 85);
+        return;
+      }
+      const qr = qrcode(0, 'M');
+      qr.addData(url); qr.make();
+      const canvas = document.getElementById('qrCanvas');
+      const cellSize = Math.floor(144 / qr.getModuleCount());
+      canvas.width = canvas.height = cellSize * qr.getModuleCount() + 16;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#000';
+      for (let r = 0; r < qr.getModuleCount(); r++)
+        for (let c = 0; c < qr.getModuleCount(); c++)
+          if (qr.isDark(r, c))
+            ctx.fillRect(c * cellSize + 8, r * cellSize + 8, cellSize, cellSize);
+    } catch(e) { console.warn('QR error:', e); }
+  }
+
+  drawQR(`${location.hostname}:${location.port}`);
+
+  // ── Camera storage ────────────────────────────────────────────────────────
+  const CAMERA_STORAGE_KEY = 'ur5e_camera_choice';
+
+  function loadSavedCamera() {
+    try {
+      return JSON.parse(localStorage.getItem(CAMERA_STORAGE_KEY)) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function saveCamera(device) {
+    localStorage.setItem(CAMERA_STORAGE_KEY,
+      JSON.stringify({ deviceId: device.deviceId, label: device.label }));
+  }
+
+  // ── Camera enumeration ────────────────────────────────────────────────────
+  // MediaDeviceInfo.label is blank until permission is granted (a fingerprinting
+  // defense), so a list built before getUserMedia shows only "Camera 1/2" and
+  // cannot distinguish a wrist camera from a scene camera. detectCameras()
+  // therefore captures once, then re-enumerates to get real labels.
+  async function populateCameras() {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const cameras = devices.filter((d) => d.kind === 'videoinput');
+    const select = document.getElementById('cameraSelect');
+    select.innerHTML = '';
+
+    if (cameras.length === 0) {
+      select.innerHTML = '<option value="">No cameras found</option>';
+      return null;
+    }
+
+    cameras.forEach((cam, i) => {
+      const option = document.createElement('option');
+      option.value = cam.deviceId;
+      option.textContent = cam.label || `Camera ${i + 1} (click Detect for name)`;
+      select.appendChild(option);
+    });
+
+    const chosen = pickCamera(devices, loadSavedCamera());
+    if (chosen) select.value = chosen.deviceId;
+    return chosen;
+  }
+
+  async function detectCameras() {
+    try {
+      // One throwaway capture to unlock the labels, then release it immediately.
+      const probe = await navigator.mediaDevices.getUserMedia({ video: true });
+      probe.getTracks().forEach((t) => t.stop());
+      await populateCameras();
+      setStatus('Cameras detected. Choose one and open it.', 'waiting');
+    } catch (e) {
+      setStatus(
+        `Camera permission denied (${e.name}). This page must be opened as ` +
+        `http://localhost:3000 on this machine — capture does not work over a LAN address.`,
+        'error');
+    }
+  }
+  window.detectCameras = detectCameras;
+
+  navigator.mediaDevices.addEventListener('devicechange', async () => {
+    const previous = document.getElementById('cameraSelect').value;
+    await populateCameras();
+    const select = document.getElementById('cameraSelect');
+    if (select.value !== previous) {
+      setStatus('Camera list changed. Verify the selected camera.', 'waiting');
+    }
+  });
+
+  populateCameras();
+
+  // ── WebSocket signaling ───────────────────────────────────────────────────
+  const STUN = {
+    iceServers: [
+      { urls: 'stun:stun.qq.com:3478' },
+      { urls: 'stun:stun.miwifi.com:3478' },
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+    ]
+  };
+
+  let ws = null;
+  let pc = null;
+  let localStream = null;
+  let receiverReady = false;
+  let statsInterval = null;
+
+  function connectWS() {
+    ws = new WebSocket(`ws://${location.host}`);
+
+    ws.onopen = () => {
+      setStatus('Connected to server. Waiting for phone...', 'waiting');
+      ws.send(JSON.stringify({ type: 'register', role: 'sender' }));
+    };
+
+    ws.onmessage = async ({ data }) => {
+      let msg;
+      try { msg = JSON.parse(data); } catch { return; }
+
+      if (msg.type === 'receiver_ready') {
+        receiverReady = true;
+        setStatus('Phone is ready. Click "Start streaming".', 'waiting');
+        if (localStream) document.getElementById('streamBtn').disabled = false;
+
+      } else if (msg.type === 'answer') {
+        if (pc) {
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          console.log('[WebRTC] Remote SDP answer set');
+        }
+
+      } else if (msg.type === 'ice') {
+        if (pc && msg.candidate) {
+          await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+        }
+
+      } else if (msg.type === 'sender_disconnected') {
+        // Server notification of sender disconnect (not expected here; ignore).
+
+      } else if (msg.type === 'error') {
+        setStatus(msg.message, 'error');
+      }
+    };
+
+    ws.onerror = () => setStatus('WebSocket connection failed. Check that the server is running.', 'error');
+    ws.onclose = () => {
+      setStatus('Server connection lost. Reconnecting in 3 seconds...', 'error');
+      receiverReady = false;
+      setTimeout(connectWS, 3000);
+    };
+  }
+  connectWS();
+
+  // ── Camera helpers ────────────────────────────────────────────────────────
+  function currentConstraints() {
+    const [w, h] = document.getElementById('resSelect').value.split('x').map(Number);
+    const fps = parseInt(document.getElementById('fpsSelect').value, 10);
+    const deviceId = document.getElementById('cameraSelect').value;
+    const video = {
+      width: { ideal: w },
+      height: { ideal: h },
+      frameRate: { ideal: fps },
+    };
+    if (deviceId) video.deviceId = { exact: deviceId };
+    return { video, audio: false };
+  }
+
+  function activeCameraLabel() {
+    const select = document.getElementById('cameraSelect');
+    return select.options[select.selectedIndex]?.textContent || 'Camera';
+  }
+
+  function sendCameraInfo() {
+    if (!localStream) return;
+    const settings = localStream.getVideoTracks()[0].getSettings();
+    ws?.send(JSON.stringify({
+      type: 'camera_info',
+      label: activeCameraLabel(),
+      width: settings.width,
+      height: settings.height,
+    }));
+  }
+
+  // ── Camera open ───────────────────────────────────────────────────────────
+  async function startCamera() {
+    try {
+      localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
+      document.getElementById('localVideo').srcObject = localStream;
+      document.getElementById('startBtn').disabled = true;
+
+      // Labels may have been blank until this capture; refresh them now.
+      await populateCameras();
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const active = devices.find(
+        (d) => d.deviceId === document.getElementById('cameraSelect').value);
+      if (active) saveCamera(active);
+
+      if (receiverReady) {
+        document.getElementById('streamBtn').disabled = false;
+        setStatus('Phone is ready. Click "Start streaming".', 'waiting');
+      } else {
+        setStatus('Camera open. Waiting for the phone to connect...', 'waiting');
+      }
+    } catch (e) {
+      setStatus(
+        `Could not open the camera (${e.name}). If permission was denied, note ` +
+        `that this page must be opened as http://localhost:3000 on this machine.`,
+        'error');
+    }
+  }
+
+  // ── Camera, resolution, and FPS switching ────────────────────────────────
+  // Camera, resolution, and FPS changes all take the same path: capture with the
+  // new constraints, then replaceTrack. camera.js owns the swap ordering; this
+  // function owns every UI consequence, including reverting the dropdown.
+  async function applyCameraChange() {
+    if (!localStream) return; // Nothing open yet; the change applies on open.
+
+    const oldTrack = localStream.getVideoTracks()[0];
+    const previousId = oldTrack.getSettings().deviceId;
+    const newId = document.getElementById('cameraSelect').value;
+
+    // Not streaming yet: just reopen locally, no peer connection involved.
+    if (!pc) {
+      oldTrack.stop();
+      localStream = await navigator.mediaDevices.getUserMedia(currentConstraints());
+      document.getElementById('localVideo').srcObject = localStream;
+      return;
+    }
+
+    const sender = pc.getSenders().find((s) => s.track && s.track.kind === 'video');
+    if (!sender) return;
+
+    const result = await switchCamera({
+      getMedia: () => navigator.mediaDevices.getUserMedia(currentConstraints()),
+      sender,
+      oldTrack,
+      newId,
+    });
+
+    if (result.ok) {
+      localStream = new MediaStream([result.track]);
+      document.getElementById('localVideo').srcObject = localStream;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const active = devices.find((d) => d.deviceId === newId);
+      if (active) saveCamera(active);
+      sendCameraInfo();
+      setStatus('Streaming (camera switched).', 'connected');
+    } else {
+      // The old track is still streaming; put the dropdown back so it reflects
+      // what the viewer is actually seeing.
+      if (previousId) document.getElementById('cameraSelect').value = previousId;
+      setStatus(`Could not switch camera: ${result.error.message}`, 'error');
+    }
+  }
+
+  document.getElementById('cameraSelect').addEventListener('change', applyCameraChange);
+  document.getElementById('resSelect').addEventListener('change', applyCameraChange);
+  document.getElementById('fpsSelect').addEventListener('change', applyCameraChange);
+
+  // ── WebRTC streaming ──────────────────────────────────────────────────────
+  async function startStream() {
+    if (!localStream || !receiverReady) return;
+
+    // Clean up any existing connection.
+    if (pc) { pc.close(); pc = null; }
+
+    pc = new RTCPeerConnection(STUN);
+
+    // Add video track to PeerConnection.
+    localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+
+    // Forward local ICE candidates to receiver.
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate) {
+        ws.send(JSON.stringify({ type: 'ice', target: 'receiver', candidate }));
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      console.log('[WebRTC] Connection state:', pc.connectionState);
+      if (pc.connectionState === 'connected') {
+        setStatus('WebRTC P2P connection established.', 'connected');
+        startStats();
+        sendCameraInfo();
+      }
+      if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+        setStatus('Connection lost.', 'error');
+        stopStats();
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      console.log('[WebRTC] ICE state:', pc.iceConnectionState);
+    };
+
+    // Create and send offer.
+    const offer = await pc.createOffer({
+      offerToReceiveVideo: false,
+      offerToReceiveAudio: false,
+    });
+    await pc.setLocalDescription(offer);
+    ws.send(JSON.stringify({ type: 'offer', sdp: pc.localDescription }));
+
+    document.getElementById('streamBtn').disabled = true;
+    document.getElementById('stopBtn').disabled = false;
+    setStatus('Establishing WebRTC connection...', 'waiting');
+  }
+
+  function stopStream() {
+    if (pc) { pc.close(); pc = null; }
+    stopStats();
+    ws?.send(JSON.stringify({ type: 'stream_stopped' }));
+    document.getElementById('stopBtn').disabled = true;
+    document.getElementById('streamBtn').disabled = false;
+    setStatus('Streaming stopped.', 'waiting');
+  }
+
+  // ── Statistics (WebRTC Stats API) ─────────────────────────────────────────
+  function startStats() {
+    stopStats();
+    statsInterval = setInterval(async () => {
+      if (!pc) return;
+      const stats = await pc.getStats();
+      let bytesSent = 0, framesSent = 0, fps = 0;
+      stats.forEach(report => {
+        if (report.type === 'outbound-rtp' && report.kind === 'video') {
+          bytesSent = report.bytesSent || 0;
+          framesSent = report.framesSent || 0;
+          fps = report.framesPerSecond || 0;
+        }
+      });
+      const kbps = Math.round(bytesSent / 1024);
+      document.getElementById('stats').textContent =
+        `FPS: ${fps.toFixed(0)}  |  Sent: ${kbps} KB  |  Frames: ${framesSent}`;
+    }, 1000);
+  }
+
+  function stopStats() {
+    clearInterval(statsInterval);
+    statsInterval = null;
+    document.getElementById('stats').textContent = '';
+  }
+
+  // ── UI helpers ────────────────────────────────────────────────────────────
+  function setStatus(text, cls) {
+    const el = document.getElementById('statusBar');
+    el.textContent = text;
+    el.className = cls || '';
+  }
+
+  // Expose to onclick attributes (module scripts have their own scope).
+  window.startCamera = startCamera;
+  window.startStream = startStream;
+  window.stopStream = stopStream;
+  </script>
+</body>
+</html>
