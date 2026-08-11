@@ -61,6 +61,8 @@
       ]
     };
     let pc = null;
+    let ws;
+    let reconnectTimer = null;
 
     // ---- Status helpers ----
     // showStatus covers the video when there is nothing to play;
@@ -75,79 +77,107 @@
       document.getElementById('status').classList.add('hidden');
     }
 
+    // ---- Reconnect guard ----
+    // Ensures only one reconnect timer is ever pending at a time so that
+    // concurrent onerror + onclose events cannot stack up multiple attempts.
+    function scheduleReconnect() {
+      if (reconnectTimer) return;
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; connectSignaling(); }, 3000);
+    }
+
     // ---- WebSocket signaling ----
-    const ws = new WebSocket(`ws://${location.host}`);
+    // Wrapped in a function so it can be re-invoked on reconnect without
+    // reloading the page (mirrors sender.html's connectWS pattern).
+    function connectSignaling() {
+      ws = new WebSocket(`ws://${location.host}`);
 
-    ws.onopen = () => {
-      showStatus('Connected. Waiting for the operator to start streaming...');
-      ws.send(JSON.stringify({ type: 'register', role: 'receiver' }));
-    };
+      ws.onopen = () => {
+        // Clear any stale camera label from a previous session so it does
+        // not misdescribe the new stream before the operator re-sends camera_info.
+        document.getElementById('cameraLabel').textContent = '';
+        document.getElementById('resLabel').textContent = '';
+        showStatus('Connected. Waiting for the operator to start streaming...');
+        ws.send(JSON.stringify({ type: 'register', role: 'receiver' }));
+      };
 
-    ws.onmessage = async ({ data }) => {
-      const msg = JSON.parse(data);
+      ws.onmessage = async ({ data }) => {
+        const msg = JSON.parse(data);
 
-      if (msg.type === 'offer') {
-        showStatus('Offer received. Establishing connection...');
+        if (msg.type === 'offer') {
+          showStatus('Offer received. Establishing connection...');
+          if (pc) { pc.close(); pc = null; }
+          pc = new RTCPeerConnection(STUN);
+          const thisPc = pc;
+
+          // Receive the remote video track
+          thisPc.ontrack = ({ streams }) => {
+            if (thisPc !== pc) return;   // stale connection; ignore
+            document.getElementById('remoteVideo').srcObject = streams[0];
+            hideStatus();
+          };
+
+          // Forward ICE candidates to the sender.
+          // thisPc guard ensures a torn-down connection cannot send stale ICE
+          // on the new socket after a reconnect.
+          thisPc.onicecandidate = ({ candidate }) => {
+            if (thisPc !== pc) return;   // stale connection; ignore
+            if (candidate) {
+              ws.send(JSON.stringify({ type: 'ice', target: 'sender', candidate }));
+            }
+          };
+
+          thisPc.onconnectionstatechange = () => {
+            if (thisPc !== pc) return;   // stale connection; ignore
+            if (thisPc.connectionState === 'disconnected') {
+              showStatus('Peer connection lost. Reconnecting...');
+            } else if (thisPc.connectionState === 'failed') {
+              showStatus('Peer connection failed. Please reload the page.');
+            } else if (thisPc.connectionState === 'closed') {
+              showStatus('Peer connection closed.');
+            }
+          };
+
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          ws.send(JSON.stringify({ type: 'answer', sdp: pc.localDescription }));
+
+        } else if (msg.type === 'ice') {
+          if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+
+        } else if (msg.type === 'camera_info') {
+          // Shown because sessions are sometimes two-person: the phone holder
+          // cannot see the operator page, so a mid-task camera switch would
+          // otherwise change their view with no explanation.
+          document.getElementById('cameraLabel').textContent = msg.label || '';
+          document.getElementById('resLabel').textContent =
+            msg.width && msg.height ? `${msg.width}x${msg.height}` : '';
+
+        } else if (msg.type === 'stream_stopped') {
+          showStatus('The operator stopped the stream.');
+          document.getElementById('cameraLabel').textContent = '';
+          document.getElementById('resLabel').textContent = '';
+
+        } else if (msg.type === 'sender_disconnected') {
+          showStatus('The operator page disconnected. Waiting for it to return...');
+          document.getElementById('cameraLabel').textContent = '';
+          document.getElementById('resLabel').textContent = '';
+        }
+      };
+
+      ws.onerror = () => {
+        showStatus('Cannot reach the server. Retrying...');
         if (pc) { pc.close(); pc = null; }
-        pc = new RTCPeerConnection(STUN);
-        const thisPc = pc;
+        scheduleReconnect();
+      };
 
-        // Receive the remote video track
-        thisPc.ontrack = ({ streams }) => {
-          if (thisPc !== pc) return;   // stale connection; ignore
-          document.getElementById('remoteVideo').srcObject = streams[0];
-          hideStatus();
-        };
-
-        // Forward ICE candidates to the sender
-        thisPc.onicecandidate = ({ candidate }) => {
-          if (thisPc !== pc) return;   // stale connection; ignore
-          if (candidate) {
-            ws.send(JSON.stringify({ type: 'ice', target: 'sender', candidate }));
-          }
-        };
-
-        thisPc.onconnectionstatechange = () => {
-          if (thisPc !== pc) return;   // stale connection; ignore
-          if (thisPc.connectionState === 'disconnected') {
-            showStatus('Peer connection lost. Reconnecting...');
-          } else if (thisPc.connectionState === 'failed') {
-            showStatus('Peer connection failed. Please reload the page.');
-          } else if (thisPc.connectionState === 'closed') {
-            showStatus('Peer connection closed.');
-          }
-        };
-
-        await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        ws.send(JSON.stringify({ type: 'answer', sdp: pc.localDescription }));
-
-      } else if (msg.type === 'ice') {
-        if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
-
-      } else if (msg.type === 'camera_info') {
-        // Shown because sessions are sometimes two-person: the phone holder cannot
-        // see the operator page, so a mid-task camera switch would otherwise change
-        // their view with no explanation.
-        document.getElementById('cameraLabel').textContent = msg.label || '';
-        document.getElementById('resLabel').textContent =
-          msg.width && msg.height ? `${msg.width}x${msg.height}` : '';
-
-      } else if (msg.type === 'stream_stopped') {
-        showStatus('The operator stopped the stream.');
-        document.getElementById('cameraLabel').textContent = '';
-        document.getElementById('resLabel').textContent = '';
-
-      } else if (msg.type === 'sender_disconnected') {
-        showStatus('The operator page disconnected. Waiting for it to return...');
-        document.getElementById('cameraLabel').textContent = '';
-        document.getElementById('resLabel').textContent = '';
-      }
-    };
-
-    ws.onerror = () => showStatus('Cannot reach the server. Check that the IP address is correct.');
-    ws.onclose = () => showStatus('Connection to the signaling server closed.');
+      ws.onclose = () => {
+        showStatus('Connection lost. Reconnecting...');
+        if (pc) { pc.close(); pc = null; }
+        scheduleReconnect();
+      };
+    }
+    connectSignaling();
   </script>
 </body>
 </html>
