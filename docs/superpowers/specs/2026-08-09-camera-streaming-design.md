@@ -149,7 +149,14 @@ Kept because sessions are **sometimes two-person** — one operator at the PC pi
 
 Target1.1's `server.js` holds single `sender`/`receiver` globals; a second sender connecting silently overwrites the first, and the displaced socket is never told. Single-role semantics are correct (that is the real topology), but the duplicate is **rejected explicitly** with an error message rather than clobbering — silent clobbering is a confusing failure on a shared robot PC.
 
-The receiver's 3-second reconnect loop ports as-is; the app's reload path sits on top of it.
+Both pages reconnect to the signaling server on a 3-second timer.
+
+**Correction (2026-08-11):** an earlier version of this section said the receiver's reconnect
+loop "ports as-is." That was wrong — the 3-second loop exists in Target1.1's *Flutter* receiver
+(`webrtc_receiver/lib/player_screen.dart`), never in its `receiver.html`. So there was nothing
+to port, and the receiver had to have one written. The app's `WKWebView` cannot substitute: it
+only reacts to *page load* failures, and a socket that dies after the page loaded successfully
+fires no navigation callback, leaving no retry affordance at all.
 
 ---
 
@@ -217,7 +224,7 @@ Selected camera unplugged | `devicechange` fires → re-enumerate → fall back 
 `replaceTrack` rejects | `switchCamera` returns `ok: false` leaving the old track running; `sender.html` reverts the dropdown and surfaces the error (§5) |
 Second sender connects | Rejected with an error message; existing sender undisturbed (§6) |
 Operator stops the stream | `stream_stopped` → app shows "stream stopped" rather than a hang |
-WebRTC connection fails after ICE | Receiver's existing 3-second reconnect loop |
+Signaling socket drops (server restart) | Both pages retry every 3 seconds; the receiver tears down its dead PeerConnection first. Note the app's retry overlay does *not* cover this case — the page loaded fine, so no navigation callback fires |
 Wrong IP or port in Settings | Web view load fails → retry overlay; UDP pose stream is independent and unaffected |
 
 ---
