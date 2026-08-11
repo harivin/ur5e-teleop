@@ -141,7 +141,9 @@ Two additions, both sender → server → receiver and informational only — th
 `camera_info` | `{label, width, height}` | App shows *which* camera it is watching |
 `stream_stopped` | — | Distinguishes a deliberate operator stop from a crash |
 
-`camera_info` is rendered as a small label overlay on the receiver page. Without it, the app shows video with no indication of which of several cameras is active — a hazard when the operator switches cameras mid-task and the person holding the phone does not know.
+`camera_info` is rendered as a small label overlay on the receiver page.
+
+Kept because sessions are **sometimes two-person** — one operator at the PC picking the camera, another holding the phone and driving. The phone holder cannot see the sender page, so a mid-task camera switch would otherwise change their view with no explanation. For a solo operator the overlay is redundant (the sender page is already in view), but the redundant case costs nothing.
 
 ### Duplicate-role handling
 
@@ -160,7 +162,7 @@ The receiver's 3-second reconnect loop ports as-is; the app's reload path sits o
 `server.js` | 160 | Ported from `Target1.1/webrtc-camera/server.js`. Static serving + WS relay. Changes: English throughout; relays the 2 new message types; rejects duplicate senders |
 `sender.html` | 380 | Ported from Target1.1. Adds camera `<select>`, *Detect cameras* button, `devicechange` listener, `localStorage` persistence, `replaceTrack` switching |
 `camera.js` | 90 | Camera logic extracted from `sender.html` for testability. Touches no DOM: `pickCamera(devices, saved) → device`, and `switchCamera({getMedia, sender, oldTrack, newId}) → {ok: true, track}` or `{ok: false, error}` — on failure it leaves `oldTrack` running and does not stop it. `sender.html` owns all DOM updates, reverting the dropdown when `ok` is false. ESM, imported by both page and test |
-`camera.test.js` | 120 | `node --test` with a stubbed `getMedia`/`sender`. Covers blank-label fallback, missing-saved-device fallback, `replaceTrack` resolve path (asserts old track stopped), reject path (asserts old track *not* stopped and `ok: false` returned) |
+`camera.test.js` | 50 | `node --test` with a stubbed `getMedia`/`sender`. Covers `switchCamera` only: resolve path (asserts old track stopped) and reject path (asserts old track *not* stopped, `ok: false` returned). `pickCamera` is deliberately untested — its fallback is visible the moment *Detect cameras* is clicked, whereas the reject branch is impractical to trigger on real hardware |
 `receiver.html` | 110 | Ported from Target1.1. Adds `camera_info` overlay and `stream_stopped` handling; restyled for full-screen phone display |
 `package.json` | 15 | `"type": "module"`, `start` script, deps `ws` + `qrcode-terminal` (both already in Target1.1 — nothing new) |
 `COLCON_IGNORE` | 0 | Empty marker |
@@ -222,7 +224,9 @@ Wrong IP or port in Settings | Web view load fails → retry overlay; UDP pose s
 
 ## 9. Testing
 
-**Unit (`node --test`, no hardware):** `camera.test.js` per §7 — the four cases around `pickCamera` and `switchCamera`. These cover the two spots where correctness is not obvious: label-blank fallback (C3) and swap-then-stop-revert ordering (C4).
+**Unit (`node --test`, no hardware):** `camera.test.js` per §7 — `switchCamera`'s resolve and reject branches.
+
+This is the only test in the repo, which is a deliberate exception rather than the start of a convention. It exists because C4's reject branch cannot practically be triggered on real hardware — it requires a camera switch that genuinely forces codec renegotiation. Untested, that path would first execute by accident, in production, mid-teleop, blanking the stream while someone is driving the arm. Every other behavior here is cheaper to verify manually (§9 below), so nothing else gets a test.
 
 **Manual, with hardware:**
 
