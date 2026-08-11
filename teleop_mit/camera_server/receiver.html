@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>Camera Receiver</title>
   <style>
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -88,27 +88,32 @@
 
       if (msg.type === 'offer') {
         showStatus('Offer received. Establishing connection...');
+        if (pc) { pc.close(); pc = null; }
         pc = new RTCPeerConnection(STUN);
+        const thisPc = pc;
 
         // Receive the remote video track
-        pc.ontrack = ({ streams }) => {
+        thisPc.ontrack = ({ streams }) => {
+          if (thisPc !== pc) return;   // stale connection; ignore
           document.getElementById('remoteVideo').srcObject = streams[0];
           hideStatus();
         };
 
         // Forward ICE candidates to the sender
-        pc.onicecandidate = ({ candidate }) => {
+        thisPc.onicecandidate = ({ candidate }) => {
+          if (thisPc !== pc) return;   // stale connection; ignore
           if (candidate) {
             ws.send(JSON.stringify({ type: 'ice', target: 'sender', candidate }));
           }
         };
 
-        pc.onconnectionstatechange = () => {
-          if (pc.connectionState === 'disconnected') {
+        thisPc.onconnectionstatechange = () => {
+          if (thisPc !== pc) return;   // stale connection; ignore
+          if (thisPc.connectionState === 'disconnected') {
             showStatus('Peer connection lost. Reconnecting...');
-          } else if (pc.connectionState === 'failed') {
+          } else if (thisPc.connectionState === 'failed') {
             showStatus('Peer connection failed. Please reload the page.');
-          } else if (pc.connectionState === 'closed') {
+          } else if (thisPc.connectionState === 'closed') {
             showStatus('Peer connection closed.');
           }
         };

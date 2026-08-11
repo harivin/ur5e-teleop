@@ -941,7 +941,31 @@ The video must fill the viewport and the page must not scroll. Replace the origi
 
 `playsinline` and `muted` are both required for reliable autoplay in a web view. `controls` is deliberately removed — the app supplies its own UI.
 
+The viewport meta tag must also carry `viewport-fit=cover`:
+
+```html
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+```
+
+Without it `env(safe-area-inset-top)` resolves to `0px` and the overlay sits under the notch on every notched iPhone — the inset variables are only populated when the viewport opts into the full display area.
+
 - [ ] **Step 2: Add the new message handlers**
+
+In the `offer` handler, close any previous connection before building a new one, and capture
+the connection each callback belongs to so a superseded connection cannot drive the UI or
+send stale ICE. A second offer is a normal occurrence — the operator stops and restarts
+streaming, or reconnects after a drop:
+
+```javascript
+if (pc) { pc.close(); pc = null; }
+pc = new RTCPeerConnection(STUN);
+const thisPc = pc;
+// Every callback checks it still owns the current connection before acting.
+thisPc.onconnectionstatechange = () => {
+  if (thisPc !== pc) return;
+  // ...
+};
+```
 
 In the `ws.onmessage` handler, add:
 
@@ -1098,21 +1122,29 @@ private struct WebView: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .black
         webView.scrollView.isScrollEnabled = false
+        // Record the URL alongside the initial load so the first updateUIView does
+        // not see it as changed and load a second time.
+        context.coordinator.lastLoadedURL = url
         webView.load(URLRequest(url: url))
         return webView
     }
 
+    // Reload on either trigger: the user tapped Retry (reloadToken), or the address
+    // changed in Settings (url). Without the url check, editing the port would leave
+    // the view silently showing the old address with no failure state to retry from.
     func updateUIView(_ webView: WKWebView, context: Context) {
-        // reloadToken changes only when the user taps Retry.
-        if context.coordinator.lastReloadToken != reloadToken {
-            context.coordinator.lastReloadToken = reloadToken
-            webView.load(URLRequest(url: url))
-        }
+        let tokenChanged = context.coordinator.lastReloadToken != reloadToken
+        let urlChanged = context.coordinator.lastLoadedURL != url
+        guard tokenChanged || urlChanged else { return }
+        context.coordinator.lastReloadToken = reloadToken
+        context.coordinator.lastLoadedURL = url
+        webView.load(URLRequest(url: url))
     }
 
     final class Coordinator: NSObject, WKNavigationDelegate {
         @Binding var loadFailed: Bool
         var lastReloadToken = 0
+        var lastLoadedURL: URL?
 
         init(loadFailed: Binding<Bool>) {
             _loadFailed = loadFailed
