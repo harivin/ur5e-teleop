@@ -379,7 +379,10 @@ const httpServer = http.createServer((req, res) => {
   // Strip any query string, then resolve inside this directory only.
   const requested = (req.url === '/' ? '/sender.html' : req.url).split('?')[0];
   const filePath = path.join(__dirname, requested);
-  if (!filePath.startsWith(__dirname)) {
+  // Compare including the separator: a bare startsWith(__dirname) would also
+  // accept a sibling directory whose name merely begins with the same
+  // characters. path.join already normalizes any '..' segments.
+  if (!filePath.startsWith(__dirname + path.sep)) {
     res.writeHead(403);
     res.end('Forbidden');
     return;
@@ -467,8 +470,10 @@ wss.on('connection', (ws) => {
     }
 
     // ── Informational, sender to receiver only ───────────────────────────
+    // The sender-identity check enforces the direction rather than assuming
+    // it: without it, a receiver could relay these back to itself.
     if (msg.type === 'camera_info' || msg.type === 'stream_stopped') {
-      safeSend(receiver, msg);
+      if (ws === sender) safeSend(receiver, msg);
       return;
     }
   });
