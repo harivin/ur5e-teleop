@@ -52,6 +52,7 @@ class UR5e:
 
         self.target_pose = None
         self.command_pose = None
+        self.last_command = None
         self.has_target = False
         self.last_target_time = None
         self._stale_target_logged = False
@@ -260,6 +261,7 @@ class UR5e:
 
             ok = self.rtde_c.servoL(command_pose.tolist(), SERVO_SPEED, SERVO_ACCEL,
                                     dt, SERVO_LOOKAHEAD, SERVO_GAIN)
+            self.last_command = command_pose.copy()
             if not ok:
                 raise RuntimeError("servoL failed")
         except Exception as e:
@@ -278,6 +280,7 @@ class UR5e:
             self.gripper_closed = close
 
     def step(self, action):
+        self.last_command = None
         if self.arm_enabled and self.connected and action is not None:
             right_hand = action.get('right', None)
 

@@ -21,7 +21,12 @@ ROBOT_VIEW_ROT = np.array([
 def load(path):
     d = np.load(path, allow_pickle=True)
     joints = d['joints'] if 'joints' in d else np.zeros((len(d['t']), 6))
-    events = d['events'].tolist() if 'events' in d and len(d['events']) > 0 else []
+    if 'event_t' in d:
+        events = list(zip(d['event_t'].tolist(), d['event_type'].tolist()))
+    elif 'events' in d and len(d['events']) > 0:
+        events = d['events'].tolist()
+    else:
+        events = []
     return d['t'], d['eef'], d['gripper'], d['phone'], joints, events
 
 
@@ -122,8 +127,8 @@ def run(path):
 
     ax_phone = fig.add_subplot(gs[1, 2], projection='3d')
     ax_phone.plot(phone[:, 0], phone[:, 1], phone[:, 2], color='darkorange', lw=1, alpha=0.5)
-    ax_phone.scatter(*phone[0], c='green', s=40, zorder=5)
-    ax_phone.scatter(*phone[-1], c='red', s=40, zorder=5)
+    ax_phone.scatter(*phone[0, :3], c='green', s=40, zorder=5)
+    ax_phone.scatter(*phone[-1, :3], c='red', s=40, zorder=5)
     dot_phone = ax_phone.plot([phone[0, 0]], [phone[0, 1]], [phone[0, 2]],
                               'o', color='white', markeredgecolor='black', ms=8, zorder=10)[0]
     ax_phone.set_title('Phone trajectory (ARKit frame)', fontsize=9)
