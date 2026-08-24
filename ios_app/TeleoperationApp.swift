@@ -1,6 +1,7 @@
 import SwiftUI
 import ARKit
 import Darwin
+internal import Combine
 
 class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     var message: String = "<Start> Initializing...!"
@@ -21,7 +22,7 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     private var udpSocket: Int32 = -1
 
-    static let defaultIP = "192.0.0.2"
+    static let defaultIP = "10.31.159.60"
     static let ipKey = "robot_ip"
     static let controlModeKey = "control_mode"
     static let defaultControlMode = "Intermediate"
@@ -430,10 +431,27 @@ struct StartTeleopButton: View {
     var body: some View {
         Button(action: {}) {
             Text("Start Teleop")
+                .fontWeight(.semibold)
                 .frame(width: 200, height: 100)
-                .background(isPressed ? Color.gray : Color.blue)
+                // Translucent so the robot camera behind it stays visible. Held
+                // state is made more opaque rather than just recoloured, because
+                // over live video a colour change alone reads poorly.
+                .background(
+                    (isPressed ? Color.gray : Color.blue)
+                        .opacity(isPressed ? 0.75 : 0.42)
+                )
                 .foregroundColor(.white)
                 .cornerRadius(10)
+                // Video content is unpredictable, so without a border the
+                // button's edges can vanish against a light or busy frame.
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .stroke(Color.white.opacity(0.8), lineWidth: 1.5)
+                        // Purely decorative: never let it absorb a touch, since
+                        // this button gates whether pose packets are sent.
+                        .allowsHitTesting(false)
+                )
+                .shadow(color: .black.opacity(0.5), radius: 3, x: 0, y: 1)
                 .scaleEffect(isPressed ? 0.9 : 1.0)
         }
         .simultaneousGesture(
