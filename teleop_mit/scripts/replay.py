@@ -61,6 +61,10 @@ def ur5e_fk(joint_angles):
 
 
 def set_equal_3d(ax, points, pad=0.15):
+    points = np.asarray(points, dtype=float)
+    points = points[np.isfinite(points).all(axis=1)]
+    if not len(points):
+        points = np.zeros((1, 3))
     mins = points.min(axis=0) - pad
     maxs = points.max(axis=0) + pad
     center = (mins + maxs) / 2.0

@@ -4,6 +4,7 @@ import numpy as np
 
 import time
 import threading
+from collections import deque
 from typing import Dict
 from scipy.spatial.transform import Rotation
 from telemoma.human_interface.teleop_core import BaseTeleopInterface, TeleopAction, TeleopObservation
@@ -11,6 +12,12 @@ from telemoma.utils.general_utils import run_threaded_command
 
 _SEQ_RE = re.compile(r'^<seq:(\d+)>\s*')
 _BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
+_PHONE_TS_RE = re.compile(r'\[t:([-+\d.eE]+),([-+\d.eE]+)\]')
+# Any bracketed token that is not the [t:...] timestamp is the tracking label.
+_TRACKING_RE = re.compile(r'\[(?!t:)([^\]]*)\]')
+
+POSE_COMMANDS = ('<Idle>', '<Start>', '<Track>', '<End>')
+PACKET_LOG_MAXLEN = 20000
 
 BUFFER_SIZE = 4096
 STABLE_START_WINDOW_SEC = 0.5
@@ -75,13 +82,17 @@ class iPhoneReader:
         self._highest_seq = {'right': -1, 'left': -1}
         self._lock = threading.Lock()
 
+        # Every datagram lands here, accepted or not; the recorder drains it.
+        self._packet_log = {side: deque(maxlen=PACKET_LOG_MAXLEN) for side in ['right', 'left']}
+        self.tracking_state = {'right': '', 'left': ''}
+
         self.stats = {
             side: {'total': 0, 'bad': 0, 'last_recv': None, 'max_gap': 0.0,
-                   'burst_count': 0, 'burst_size': 0, 'max_burst': 0}
+                   'burst_count': 0, 'burst_size': 0, 'max_burst': 0, 'untracked': 0}
             for side in ['right', 'left']
         }
         self._burst_window = 0.010
-        self._stats_last_print = time.time()
+        self._stats_last_print = time.monotonic()
         self.freeze_threshold = 0.5
         self.connected = {'right': False, 'left': False}
         self.disconnect_threshold = 2.0
@@ -108,12 +119,12 @@ class iPhoneReader:
                 continue
             except socket.timeout:
                 if self.connected[side] and self.stats[side]['last_recv'] is not None:
-                    if time.time() - self.stats[side]['last_recv'] > self.disconnect_threshold:
+                    if time.monotonic() - self.stats[side]['last_recv'] > self.disconnect_threshold:
                         print(f'[DISCONNECTED] {side} iPhone disconnected')
                         self.connected[side] = False
                 continue
 
-            now = time.time()
+            now = time.monotonic()
             if self.stats[side]['last_recv'] is not None:
                 gap = now - self.stats[side]['last_recv']
                 if gap > self.freeze_threshold:
@@ -137,23 +148,70 @@ class iPhoneReader:
             self.stats[side]['last_recv'] = now
             self.stats[side]['total'] += 1
 
-            text = data.decode('utf8')
+            text = data.decode('utf8', errors='replace')
+
+            seq = -1
             m = _SEQ_RE.match(text)
             if m:
                 seq = int(m.group(1))
+
+            phone_t = phone_wall = float('nan')
+            ts = _PHONE_TS_RE.search(text)
+            if ts:
+                try:
+                    phone_t, phone_wall = float(ts.group(1)), float(ts.group(2))
+                except ValueError:
+                    pass
+
+            track = _TRACKING_RE.search(text)
+            tracking = track.group(1) if track else ''
+
+            reject = ''
+            if m:
                 if '<Start>' in text:
                     self._highest_seq[side] = seq
                 elif seq < self._highest_seq[side]:
-                    self.stats[side]['bad'] += 1
-                    continue
+                    reject = 'seq'
                 else:
                     self._highest_seq[side] = seq
 
             parsed = self._parse(text, side)
-            if parsed is not None:
-                with self._lock:
+            if parsed is None:
+                reject = reject or 'parse'
+            elif tracking and tracking != 'normal' and parsed['command'] in POSE_COMMANDS:
+                # ARKit does not trust this pose, so it must not drive the arm,
+                # but it is recorded so tracking loss is distinguishable from
+                # a dropped packet.
+                reject = reject or 'tracking'
+
+            if reject in ('seq', 'parse'):
+                self.stats[side]['bad'] += 1
+            elif reject == 'tracking':
+                self.stats[side]['untracked'] += 1
+
+            if tracking and tracking != self.tracking_state[side]:
+                prev = self.tracking_state[side] or 'init'
+                print(f'[TRACKING] {side}: {prev} -> {tracking}')
+                self.tracking_state[side] = tracking
+
+            with self._lock:
+                self._packet_log[side].append({
+                    't': now,
+                    'phone_t': phone_t,
+                    'phone_wall': phone_wall,
+                    'seq': seq,
+                    'command': parsed['command'] if parsed else '',
+                    'pos': parsed['pos'] if parsed else np.full(3, np.nan),
+                    'quat': parsed['quat'] if parsed else np.full(4, np.nan),
+                    'pose_valid': bool(parsed and parsed['command'] in POSE_COMMANDS),
+                    'tracking': tracking,
+                    'accepted': not reject,
+                    'reject': reject,
+                })
+
+                if not reject:
                     self._queue[side].append((now, parsed))
-                    if parsed['command'] in ['<Idle>', '<Start>', '<Track>', '<End>']:
+                    if parsed['command'] in POSE_COMMANDS:
                         self.latest_pose[side] = (now, parsed['pos'].copy(), parsed['quat'].copy())
                         self.pose_history[side].append((now, parsed['pos'].copy(), parsed['quat'].copy()))
                         cutoff = now - 2.0
@@ -161,19 +219,30 @@ class iPhoneReader:
                             item for item in self.pose_history[side] if item[0] >= cutoff
                         ]
 
-            if time.time() - self._stats_last_print >= 5.0:
+            if time.monotonic() - self._stats_last_print >= 5.0:
                 for s in ['right', 'left']:
                     st = self.stats[s]
                     if st['total'] > 0:
                         print(f'[STATS] {s}: {st["total"]} pkts | {st["bad"]} bad | '
+                              f'{st["untracked"]} untracked | '
                               f'max gap {st["max_gap"]:.3f}s | '
                               f'bursts {st["burst_count"]} | max burst {st["max_burst"]}')
-                self._stats_last_print = time.time()
+                self._stats_last_print = time.monotonic()
+
+    def drain_packets(self):
+        """Hand over and clear the packet log for every side."""
+        with self._lock:
+            out = {side: list(log) for side, log in self._packet_log.items()}
+            for log in self._packet_log.values():
+                log.clear()
+        return out
 
     def _parse(self, data_strings, side):
-        # Strip <seq:N> prefix and any [trackingState] tokens
+        # Strip <seq:N> prefix and the [trackingState] / [t:...] tokens
         data_strings = _SEQ_RE.sub('', data_strings)
         data_strings = _BRACKET_RE.sub('', data_strings).strip()
+        if not data_strings:
+            return None
         if '<' in data_strings[1:]:
             if '<Start>' in data_strings[0:]:
                 idx = data_strings[1:].find('<') + 1
@@ -188,14 +257,12 @@ class iPhoneReader:
             params = np.array([float(s) for s in parts[1:]])
             return dict(
                 command=command,
-                pos=params[:3] if command in ['<Idle>', '<Start>', '<Track>', '<End>'] else np.zeros(3),
-                quat=np.r_[params[4:7], params[3]] if command in ['<Idle>', '<Start>', '<Track>', '<End>'] else np.r_[np.zeros(3), 1],
+                pos=params[:3] if command in POSE_COMMANDS else np.zeros(3),
+                quat=np.r_[params[4:7], params[3]] if command in POSE_COMMANDS else np.r_[np.zeros(3), 1],
             )
         except ValueError:
-            self.stats[side]['bad'] += 1
             print(f'[BAD PKT] {side}: Failed to parse: {parts}')
         except IndexError as e:
-            self.stats[side]['bad'] += 1
             print(f'[BAD PKT] {side}: IndexError: {e}')
         return None
 
@@ -230,10 +297,14 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.target_gripper = {'right': 1, 'left': 1}
         self.rot_locked = {'right': False, 'left': False}
         self.experiment_running = False
+        self.app_version = ''
         self._state_lock = threading.Lock()
 
         self.phone_reader = iPhoneReader(address, port)
         self.reset_state()
+
+    def drain_packets(self):
+        return self.phone_reader.drain_packets()
 
     def _apply_control_mode(self, mode, announce=True):
         preset = CONTROL_MODE_PRESETS.get(mode)
@@ -259,7 +330,13 @@ class MobilePhonePolicy(BaseTeleopInterface):
         return True
 
     def _extract_control_mode(self, command):
-        prefix = '<ControlMode:'
+        return self._extract_tagged(command, '<ControlMode:')
+
+    def _extract_app_version(self, command):
+        return self._extract_tagged(command, '<AppVersion:')
+
+    @staticmethod
+    def _extract_tagged(command, prefix):
         if not command.startswith(prefix) or not command.endswith('>'):
             return None
         return command[len(prefix):-1]
@@ -294,7 +371,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.phone_origin = {'right': None, 'left': None}
 
     def _stable_start_ok(self, side):
-        now = time.time()
+        now = time.monotonic()
         with self.phone_reader._lock:
             history = list(self.phone_reader.pose_history[side])
         warmup_history = [item for item in history if now - item[0] <= STABLE_START_WINDOW_SEC]
@@ -376,6 +453,11 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         elif cmd == '<LockRot>':
                             self.rot_locked[side] = not self.rot_locked[side]
                             print(f'[ROT LOCK] {side}: {"locked" if self.rot_locked[side] else "unlocked"}')
+                        elif self._extract_app_version(cmd) is not None:
+                            version = self._extract_app_version(cmd)
+                            if version != self.app_version:
+                                self.app_version = version
+                                print(f'[APP] Phone app version {version}')
                         elif self._extract_control_mode(cmd) is not None:
                             mode = self._extract_control_mode(cmd)
                             with self._state_lock:
@@ -436,7 +518,8 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     quat = last_pkt['quat']
 
                     if (command in ['<Idle>', '<ExpStart>', '<ExpStop>']
-                            or self._extract_control_mode(command) is not None):
+                            or self._extract_control_mode(command) is not None
+                            or self._extract_app_version(command) is not None):
                         continue
 
                     with self._state_lock:
@@ -497,7 +580,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 if latest is None:
                     return None
                 pose_t, pos, quat = latest
-                if time.time() - pose_t > 0.3:
+                if time.monotonic() - pose_t > 0.3:
                     return None
 
                 robot_pos = np.array(robot_obs["cartesian_position"][:3])

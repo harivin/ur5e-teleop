@@ -53,6 +53,7 @@ rerun `pip install -e .` here — it rewrites the shared `easy-install.pth` and
 repoints that other checkout at this code. Prepend this copy instead, per shell:
 
 ```bash
+source ~/ziling_ws/install/setup.bash
 export PYTHONPATH=/home/leap-ros2/ziling_ws/src/ur5e-teleop/teleop_mit/src/telemoma:$PYTHONPATH
 ```
 
@@ -73,7 +74,21 @@ ros2 launch teleop_mit teleop.launch.py robot_ip:=192.168.0.101
 
 Robot must be powered on and in **Remote Control** mode on the teach pendant. The gripper node launches automatically.
 
-> Add `source /opt/ros/humble/setup.bash` and `source ~/ros2_ws/install/setup.bash` to `~/.bashrc` so you don't need to run them each session.
+> **Source this workspace last.** `~/.bashrc` already sources
+> `~/ros2_ws/install/setup.bash`, which contains an older build of the same
+> package. Whichever is sourced last wins, so without the line below
+> `ros2 launch teleop_mit` silently runs the old code and writes recordings to
+> `~/bags/Akash` in the old schema - no actions, no phone packets, no video.
+>
+> ```bash
+> source ~/ziling_ws/install/setup.bash
+> export PYTHONPATH=/home/leap-ros2/ziling_ws/src/ur5e-teleop/teleop_mit/src/telemoma:$PYTHONPATH
+> ```
+>
+> Both lines are needed: the first fixes `teleop_mit`, the second fixes
+> `telemoma`, whose pip editable install reorders `sys.path` ahead of anything
+> ROS sets. Confirm with `ros2 pkg prefix teleop_mit` - it must print the
+> `ziling_ws` path.
 
 ---
 
@@ -113,12 +128,20 @@ cd ~/ros2_ws/src/teleop_mit/camera_server
 npm start
 ```
 
-Then open **`http://localhost:3000`** in Chrome **on the robot PC**.
+Then open **`http://localhost:3000`** in a browser **on the robot PC**. Chrome
+and Firefox both work; this machine has Firefox.
 
 > The `localhost` part is not optional. Browsers only allow camera capture from
 > a secure context, and `localhost` qualifies while a LAN IP such as
 > `http://192.168.0.101:3000` does not — the camera will fail to open. View the
 > page on the machine the camera is plugged into.
+
+> **Grant camera permission once before you ever start teleop.** Until this
+> origin has permission, `enumerateDevices()` returns blank device IDs, so the
+> page cannot ask for the mirror by name and can only request the browser's
+> default camera. If teleop is already holding that camera, **Detect cameras**
+> fails and no amount of mirroring helps. With teleop stopped, click **Detect
+> cameras** and allow access - the IDs persist for the origin afterwards.
 
 On the page: click **Detect cameras** to load real camera names, pick one,
 click **Open camera**, then **Start streaming** once the phone has connected.
@@ -147,17 +170,51 @@ port as pose, which starts and stops logging on the robot PC. Each episode write
 one `.npz` plus one `.avi` per camera to `~/ziling_ws/logs/replays/`, named
 `experiment_<YYYYmmdd_HHMMSS>`.
 
+**Robot stream** — one row per control step, 125 Hz, length `N`:
+
 | Key | Shape | Contents |
 | --- | --- | --- |
 | `t` | (N,) | seconds since recording start |
 | `eef` | (N,7) | measured TCP pose, position + quaternion |
-| `gripper` | (N,) | commanded gripper state, 0 open / 1 closed |
-| `phone` | (N,7) | phone pose, position + quaternion |
 | `joints` | (N,6) | joint angles |
-| `cmd` | (N,6) | **action** - the pose passed to `servoL`, position + rotvec; NaN if no command was issued that step |
-| `event_t`, `event_type` | (M,) | `collision`, `reconnect`, `gripper` |
-| `meta` | scalar | JSON: task, robot IP, absolute start time, camera list |
+| `joint_vel` | (N,6) | joint velocities |
+| `joint_current` | (N,6) | joint currents, amperes |
+| `tcp_speed` | (N,6) | TCP speed, linear + angular |
+| `tcp_force` | (N,6) | TCP force-torque |
+| `target_tcp` | (N,6) | the controller's own target pose, position + rotvec |
+| `target_q` | (N,6) | the controller's own target joint angles |
+| `target_pre_limit` | (N,6) | **target before the speed limiter**, position + rotvec |
+| `cmd` | (N,6) | **action** - the pose passed to `servoL`, position + rotvec |
+| `gripper` | (N,) | commanded gripper state, 0 open / 1 closed |
+| `phone` | (N,7) | phone pose used for control that step, position + quaternion |
+| `limiter_active` | (N,) | the speed limiter clipped this step |
+| `jump_rejected` | (N,) | the target was refused as an unsafe jump |
+| `stale_hold` | (N,) | no fresh target, holding the current pose |
+| `*_valid` | (N,) | `eef`, `robot`, `cmd`, `target_pre_limit`, `phone` |
+
+**Phone packet stream** — one row per datagram at the phone's native rate,
+length `P`, **including packets that were rejected**:
+
+| Key | Shape | Contents |
+| --- | --- | --- |
+| `pkt_t` | (P,) | arrival time on the PC, same clock as `t` |
+| `pkt_phone_t` | (P,) | ARKit frame timestamp from the phone |
+| `pkt_phone_wall` | (P,) | phone wall clock at send, unix seconds |
+| `pkt_seq` | (P,) | sequence number, `-1` if absent |
+| `pkt_command` | (P,) | `<Track>`, `<Start>`, `<ExpStart>`, ... |
+| `pkt_pos`, `pkt_quat` | (P,3), (P,4) | pose as sent |
+| `pkt_tracking` | (P,) | `normal`, `limited:excessiveMotion`, `notAvailable`, ... |
+| `pkt_accepted` | (P,) | this packet reached the control path |
+| `pkt_reject` | (P,) | `''`, `tracking`, `seq`, `parse` |
+| `pkt_pose_valid` | (P,) | the packet carried a pose at all |
+
+**Per episode:**
+
+| Key | Shape | Contents |
+| --- | --- | --- |
+| `event_t`, `event_type` | (M,) | `collision`, `reconnect`, `gripper`, `tracking_lost`, `tracking_ok` |
 | `<name>_t` | (F,) | frame timestamps per camera, same clock as `t` |
+| `meta` | scalar | JSON, see below |
 
 Index video frames by `<name>_t`, never by `frame_index / 30` - real capture rate
 drifts and cameras need a moment to warm up. The `.npz` loads without
@@ -165,11 +222,80 @@ drifts and cameras need a moment to warm up. The `.npz` loads without
 
 ```bash
 ros2 launch teleop_mit teleop.launch.py \
-  cameras:='wrist=0,scene=2:10' task:=pick_yellow_block
+  cameras:='wrist=2:10,scene=0' task:=pick_yellow_block
 ```
 
-Camera syntax is `name=source[:mirror]` over `/dev/videoN`. Only even-numbered
-nodes capture; odd ones are metadata-only. `cameras:=''` disables video.
+Camera syntax is `name=source[:mirror]` over `/dev/videoN`. The name is only a
+label - it picks the `.avi` filename and the `<name>_t` key, so make it match
+where the camera is physically mounted. `cameras:=''` disables video.
+
+Cameras on this machine:
+
+| Device | Camera | Usual role |
+| --- | --- | --- |
+| `/dev/video2` | Logitech BRIO | wrist |
+| `/dev/video0` | Integrated Camera | scene |
+| `/dev/video10` | `brio_mirror` loopback | not a camera - see below |
+
+Each entry needs a **distinct** source: `wrist=2,scene=2:10` names one physical
+camera twice, and the second one fails to open. Only one entry may carry a
+`:mirror` suffix, because the loopback module is loaded with `devices=1`.
+Odd-numbered nodes (`/dev/video1`, `/dev/video3`) are metadata-only and never
+capture.
+
+### Conventions
+
+- **Missing data is `NaN` with a matching `*_valid` flag**, never a zero
+  placeholder. A dropped RTDE read and the arm sitting at the origin are
+  different things, so filter on the flag rather than testing for zero.
+- **All `t` arrays are monotonic seconds since the episode started.** They are
+  immune to NTP steps, so they are safe to difference. `meta.clock` carries the
+  one wall-clock anchor (`start_wall_unix`, `start_wall_iso`) if you need to line
+  an episode up against something outside the recording.
+- Quaternions are **xyzw** in the `.npz`; the UDP wire carries wxyz and is
+  reordered on receipt. UR poses in `cmd`, `target_tcp` and `target_pre_limit`
+  use rotation vectors, not quaternions. `meta.conventions` restates all of this
+  inside every file.
+
+### Tracking loss
+
+The phone sends every ARKit frame with its tracking label attached. Frames ARKit
+does not trust are recorded but refused for control, and show up as
+`pkt_reject == 'tracking'` plus `tracking_lost` / `tracking_ok` events. Tracking
+loss is therefore distinguishable from network loss - a gap in `pkt_seq` is the
+network, a run of rejected packets is the phone.
+
+### What is in `meta`
+
+Task, robot IP, clock anchor, conventions, the per-key schema, and a `setup`
+block recorded once per episode: git commit and dirty flag for the PC code, the
+phone app version, the active control mode, the robot's TCP offset and payload,
+the servo and limiter constants, and the camera inventory. Exposure, white
+balance and focus are pinned to manual at camera open and the resulting values
+are recorded per camera, so brightness cannot drift mid-episode.
+
+### Recovering a crashed episode
+
+The recorder streams to `<stem>_robot.bin`, `<stem>_phone.bin`,
+`<stem>_events.jsonl` and `<stem>_meta.json` while the episode runs, and folds
+them into the `.npz` at `<ExpStop>`. Nothing is held only in memory, so a crash
+costs at most the last fraction of a second rather than the whole attempt.
+
+If those files are still present, the node died mid-episode. Rebuild the `.npz`:
+
+```bash
+python3 ~/ros2_ws/install/teleop_mit/share/teleop_mit/scripts/recover.py
+```
+
+Recovered episodes are marked `meta.recovered` and their video timestamps are
+reconstructed at the nominal frame rate, so treat frame timing in them as
+approximate.
+
+To check the pipeline without a robot or phone attached:
+
+```bash
+python3 ~/ros2_ws/src/teleop_mit/scripts/check_recording.py
+```
 
 ### Streaming and recording the same camera
 
@@ -178,10 +304,21 @@ streaming to the phone and the recorder cannot both open the same camera. The
 `:mirror` suffix solves this: the recorder owns the real camera and republishes
 frames to a `v4l2loopback` device that the browser reads instead.
 
-One-time setup:
+One-time setup. The Ubuntu 22.04 package (`v4l2loopback-dkms`, 0.12.7) **does
+not build on kernel 6.8** - it calls `strlcpy`, which the kernel removed, and
+fails with `implicit declaration of function 'strlcpy'`. Build 0.15.4 from
+source instead:
 
 ```bash
-sudo apt install v4l2loopback-dkms v4l-utils
+sudo apt install v4l-utils
+git clone https://github.com/umlaeute/v4l2loopback.git ~/v4l2loopback
+cd ~/v4l2loopback && make
+
+sudo apt-get remove -y v4l2loopback-dkms          # drop the broken 0.12.7
+sudo cp -r ~/v4l2loopback /usr/src/v4l2loopback-0.15.4
+sudo dkms add -m v4l2loopback -v 0.15.4
+sudo dkms build -m v4l2loopback -v 0.15.4
+sudo dkms install -m v4l2loopback -v 0.15.4
 sudo modprobe v4l2loopback devices=1 video_nr=10 card_label=brio_mirror exclusive_caps=1
 ```
 
@@ -196,13 +333,21 @@ echo 'options v4l2loopback devices=1 video_nr=10 card_label=brio_mirror exclusiv
 Then, **in this order**:
 
 1. In the browser, stop the stream so it releases the real camera.
-2. Start teleop with `cameras:='scene=2:10'`. Look for
-   `[VIDEO] scene live 640x480 -> mirror /dev/video10`.
+2. Start teleop with `cameras:='wrist=2:10'`. Look for
+   `[VIDEO] wrist live 640x480 -> mirror /dev/video10`.
 3. In the sender page, **Detect cameras**, pick **brio_mirror**, then
    **Open camera** and **Start streaming**.
 
 The recorder holds the camera for the whole session, so the phone feed keeps
 running between episodes.
+
+> **"Detect cameras" finds nothing while teleop is running.** The recorder owns
+> every real camera it was given, so only the mirror is left for the browser.
+> The page probes each device in turn and will find `brio_mirror` - **but only
+> if this origin already has camera permission**. Without it the page can only
+> ask for the default camera, which teleop is holding. Grant permission once
+> with teleop stopped. Check who holds what with
+> `fuser -v /dev/video0 /dev/video2 /dev/video10`.
 
 > If a camera cannot be opened you get a `*** WARNING: no camera opened ***`
 > banner at startup. Do not collect data past that point - the episodes will

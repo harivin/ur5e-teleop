@@ -16,9 +16,17 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     private var lastFrameTime: Double = 0
     private var droppedFrames: Int = 0
     private var totalFrames: Int = 0
+    private var lastTrackingState: String = ""
 
     var session: ARSession = ARSession()
     private var initialPoseSent: Bool = false
+
+    static var appVersion: String {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        return "\(short)+\(build)"
+    }
 
     private var udpSocket: Int32 = -1
 
@@ -87,7 +95,13 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
             print("[UDP] connect() failed: \(errno)")
         } else {
             print("[UDP] POSIX socket connected to \(robotIP):6789")
+            sendAppVersion()
         }
+    }
+
+    // Recorded in the episode metadata so a dataset can be traced to a phone build.
+    func sendAppVersion() {
+        sendData("<AppVersion:\(Self.appVersion)>")
     }
 
     func sendData(_ data: String) {
@@ -122,6 +136,8 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
 
     func startExperiment() {
         experimentRunning = true
+        // Re-sent per episode: the PC may have started listening after app launch.
+        sendAppVersion()
         sendData("<ExpStart>")
         print("Experiment started")
     }
@@ -180,13 +196,18 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
         let poseData = "\(command) \(translation.x) \(translation.y) \(translation.z) \(rotation.vector.w) \(rotation.vector.x) \(rotation.vector.y) \(rotation.vector.z)"
         //message = poseData
 
-        let accurate = isTrackingAccurate(frame)
-        if accurate || command == "<End>" {
-            let packet = "<seq:\(seqNum)> [\(trackingState)] \(poseData)"
-            sendData(packet)
-        } else {
+        // Every frame goes on the wire carrying its tracking label, including
+        // frames ARKit does not trust. The PC refuses those for control but
+        // records them, so tracking loss no longer looks like network loss.
+        let packet = "<seq:\(seqNum)> [\(trackingState)] [t:\(frame.timestamp),\(now)] \(poseData)"
+        sendData(packet)
+
+        if !isTrackingAccurate(frame) {
             droppedFrames += 1
-            print("[DIAG] Dropped (tracking=\(trackingState)) seq=\(seqNum)")
+        }
+        if trackingState != lastTrackingState {
+            print("[DIAG] Tracking \(lastTrackingState.isEmpty ? "init" : lastTrackingState) -> \(trackingState) seq=\(seqNum)")
+            lastTrackingState = trackingState
         }
 
         if command == "<Start>" {

@@ -221,7 +221,9 @@
     select.innerHTML = '';
 
     if (cameras.length === 0) {
-      select.innerHTML = '<option value="">No cameras found</option>';
+      // Firefox hides the device list entirely until the origin has camera
+      // permission, so an empty list usually means "not allowed yet".
+      select.innerHTML = '<option value="">No cameras listed - click Detect cameras</option>';
       return null;
     }
 
@@ -238,16 +240,50 @@
   }
 
   async function detectCameras() {
-    try {
-      // One throwaway capture to unlock the labels, then release it immediately.
-      const probe = await navigator.mediaDevices.getUserMedia({ video: true });
-      probe.getTracks().forEach((t) => t.stop());
-      await populateCameras();
-      setStatus('Cameras detected. Choose one and open it.', 'waiting');
-    } catch (e) {
+    // The recorder holds the real cameras for a whole session, so the browser's
+    // default pick is usually busy. Probe each device in turn: the loopback
+    // mirror still opens, and one success unlocks the labels for all of them.
+    const known = await navigator.mediaDevices.enumerateDevices();
+    // deviceId stays blank until this origin has camera permission, so until
+    // then the mirror cannot be requested by name at all.
+    const addressable = known.filter((d) => d.kind === 'videoinput' && d.deviceId);
+    const attempts = addressable
+      .map((d) => ({ video: { deviceId: { exact: d.deviceId } } }));
+    attempts.push({ video: true });
+
+    let lastError = null;
+    for (const constraints of attempts) {
+      try {
+        const probe = await navigator.mediaDevices.getUserMedia(constraints);
+        probe.getTracks().forEach((t) => t.stop());
+        await populateCameras();
+        setStatus('Cameras detected. Choose one and open it.', 'waiting');
+        return;
+      } catch (e) {
+        lastError = e;
+      }
+    }
+
+    const e = lastError || new Error('no camera');
+    const busy = e.name === 'NotReadableError' || e.name === 'TrackStartError';
+    if (busy && !addressable.length) {
+      setStatus(
+        'The default camera is busy and this page has no camera permission yet, ' +
+        'so the mirror cannot be requested by name. Click Detect cameras again ' +
+        'and choose the mirror in the browser permission prompt. If the prompt ' +
+        'has no camera chooser, stop teleop once, allow access, then restart it.',
+        'error');
+    } else if (busy) {
+      setStatus(
+        'Every camera is in use by another process. If teleop is recording it ' +
+        'owns the real cameras - launch it with a :mirror suffix and pick the ' +
+        'mirror device here instead.', 'error');
+    } else if (e.name === 'NotFoundError' || e.name === 'OverconstrainedError') {
+      setStatus('No camera found. Check that it is plugged in.', 'error');
+    } else {
       setStatus(
         `Camera permission denied (${e.name}). This page must be opened as ` +
-        `http://localhost:3000 on this machine — capture does not work over a LAN address.`,
+        `http://localhost:3000 on this machine - capture does not work over a LAN address.`,
         'error');
     }
   }

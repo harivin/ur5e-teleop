@@ -60,6 +60,13 @@ class UR5e:
         self.max_rot_speed = MAX_ROT_SPEED
         self._limiter_last_log = 0.0
 
+        # Per-step recording outputs, refreshed at the top of every step().
+        self.last_state = {'valid': False}
+        self.target_pre_limit = None
+        self.limiter_active = False
+        self.jump_rejected = False
+        self.stale_hold = False
+
 
         while not self.connected:
             try:
@@ -129,6 +136,78 @@ class UR5e:
         except Exception:
             return np.zeros(6)
 
+    def read_full_state(self):
+        """One RTDE snapshot, so every recorded stream comes from the same packet."""
+        state = {'valid': False}
+        if not self.connected:
+            return state
+        try:
+            state['tcp'] = np.array(self.rtde_r.getActualTCPPose(), dtype=float)
+            state['q'] = np.array(self.rtde_r.getActualQ(), dtype=float)
+            state['qd'] = np.array(self.rtde_r.getActualQd(), dtype=float)
+            state['current'] = np.array(self.rtde_r.getActualCurrent(), dtype=float)
+            state['tcp_speed'] = np.array(self.rtde_r.getActualTCPSpeed(), dtype=float)
+            state['tcp_force'] = np.array(self.rtde_r.getActualTCPForce(), dtype=float)
+            state['target_tcp'] = np.array(self.rtde_r.getTargetTCPPose(), dtype=float)
+            state['target_q'] = np.array(self.rtde_r.getTargetQ(), dtype=float)
+            state['valid'] = True
+        except Exception:
+            pass
+        return state
+
+    def setup_record(self):
+        """Rig constants worth pinning to an episode: they change between sessions."""
+        record = {'robot_ip': self.robot_ip, 'control_freq': CONTROL_FREQ,
+                  'servo': {'speed': SERVO_SPEED, 'accel': SERVO_ACCEL,
+                            'lookahead': SERVO_LOOKAHEAD, 'gain': SERVO_GAIN},
+                  'limits': {'max_pos_speed': MAX_POS_SPEED, 'max_rot_speed': MAX_ROT_SPEED,
+                             'max_target_jump_pos': MAX_TARGET_JUMP_POS,
+                             'max_target_jump_rot': MAX_TARGET_JUMP_ROT,
+                             'stale_target_timeout_s': STALE_TARGET_TIMEOUT_SEC}}
+        for key, read in (('tcp_offset', lambda: self.rtde_c.getTCPOffset()),
+                          ('payload_mass', lambda: self.rtde_r.getPayload()),
+                          ('payload_cog', lambda: self.rtde_r.getPayloadCog()),
+                          ('robot_mode', lambda: self.rtde_r.getRobotMode()),
+                          ('robot_status_bits', lambda: self.rtde_c.getRobotStatus())):
+            try:
+                value = read()
+            except Exception as e:
+                record[key] = f'unavailable: {e}'
+                continue
+            record[key] = list(value) if isinstance(value, (list, tuple)) else value
+        return record
+
+    def record_snapshot(self):
+        """Everything the logger needs for one control step."""
+        state = self.last_state
+        valid = bool(state.get('valid'))
+        tcp = state.get('tcp')
+        if valid and tcp is not None:
+            eef = np.concatenate([tcp[:3], Rotation.from_rotvec(tcp[3:]).as_quat()])
+        else:
+            eef = np.full(7, np.nan)
+        nan6 = np.full(6, np.nan)
+        return {
+            'eef': eef,
+            'eef_valid': valid,
+            'joints': state.get('q', nan6) if valid else nan6,
+            'joint_vel': state.get('qd', nan6) if valid else nan6,
+            'joint_current': state.get('current', nan6) if valid else nan6,
+            'tcp_speed': state.get('tcp_speed', nan6) if valid else nan6,
+            'tcp_force': state.get('tcp_force', nan6) if valid else nan6,
+            'target_tcp': state.get('target_tcp', nan6) if valid else nan6,
+            'target_q': state.get('target_q', nan6) if valid else nan6,
+            'robot_valid': valid,
+            'cmd': self.last_command if self.last_command is not None else nan6,
+            'cmd_valid': self.last_command is not None,
+            'target_pre_limit': self.target_pre_limit if self.target_pre_limit is not None else nan6,
+            'target_pre_limit_valid': self.target_pre_limit is not None,
+            'limiter_active': self.limiter_active,
+            'jump_rejected': self.jump_rejected,
+            'stale_hold': self.stale_hold,
+            'gripper': float(self.gripper_closed),
+        }
+
     def _joint_scale(self):
         try:
             q = np.abs(self.rtde_r.getActualQ())
@@ -176,6 +255,8 @@ class UR5e:
             self.has_target = False
             self.last_target_time = None
             self._stale_target_logged = False
+            self.jump_rejected = True
+            self.target_pre_limit = np.concatenate([target_pos, target_rotvec])
             self.logger.warn(
                 "Rejected unsafe target jump; waiting for fresh Start Teleop. "
                 f"pos={pos_jump:.3f}m rot={rot_jump:.3f}rad"
@@ -187,12 +268,13 @@ class UR5e:
             return False
 
         self.target_pose = np.concatenate([target_pos, target_rotvec])
+        self.target_pre_limit = self.target_pose.copy()
         if np.isfinite(max_pos_speed) and max_pos_speed > 0:
             self.max_pos_speed = float(max_pos_speed)
         if np.isfinite(max_rot_speed) and max_rot_speed > 0:
             self.max_rot_speed = float(max_rot_speed)
         self.has_target = True
-        self.last_target_time = time.time()
+        self.last_target_time = time.monotonic()
         self._stale_target_logged = False
         return True
 
@@ -217,15 +299,16 @@ class UR5e:
             step_rotvec = rot_delta.as_rotvec() / rot_dist * max_rot_step
             command_pose[3:] = (base_rot * Rotation.from_rotvec(step_rotvec)).as_rotvec()
 
-        if (pos_clipped or rot_clipped) and time.time() - self._limiter_last_log > 0.5:
+        if (pos_clipped or rot_clipped) and time.monotonic() - self._limiter_last_log > 0.5:
             self.logger.info(
                 "Limiter active | "
                 f"pos={pos_dist * 1000:.1f}mm limit={max_pos_step * 1000:.1f}mm "
                 f"rot={np.rad2deg(rot_dist):.1f}deg "
                 f"limit={np.rad2deg(max_rot_step):.1f}deg"
             )
-            self._limiter_last_log = time.time()
+            self._limiter_last_log = time.monotonic()
 
+        self.limiter_active = bool(pos_clipped or rot_clipped)
         self.command_pose = command_pose.copy()
         return command_pose
 
@@ -236,12 +319,13 @@ class UR5e:
             dt = 1.0 / CONTROL_FREQ
 
             if self.has_target and self.last_target_time is not None:
-                age = time.time() - self.last_target_time
+                age = time.monotonic() - self.last_target_time
                 if age > STALE_TARGET_TIMEOUT_SEC:
                     self.target_pose = None
                     self.command_pose = None
                     self.has_target = False
                     self.last_target_time = None
+                    self.stale_hold = True
                     if not self._stale_target_logged:
                         self.logger.warn(
                             f"Target stale for {age:.3f}s; holding current TCP pose."
@@ -281,6 +365,11 @@ class UR5e:
 
     def step(self, action):
         self.last_command = None
+        self.target_pre_limit = None
+        self.limiter_active = False
+        self.jump_rejected = False
+        self.stale_hold = False
+        self.last_state = self.read_full_state()
         if self.arm_enabled and self.connected and action is not None:
             right_hand = action.get('right', None)
 
@@ -298,7 +387,7 @@ class UR5e:
                     self.locked_command_rotvec = None
                     self.locked_yaw = 0.0
                     self.rtde_c.servoStop()
-                    self.rtde_c.moveJ([-3.078, -1.907, 2.141, -1.805, -1.565, -2.160], speed=0.15, acceleration=0.1)
+                    self.rtde_c.moveJ([-1.565, -1.907, 2.141, -1.805, -1.565, 0.00], speed=0.15, acceleration=0.1)
                     self.logger.warn("Reset complete; motion disabled until fresh Start Teleop.")
                     self.steps += 1
                     return self.get_observation(), 0, False, {}
@@ -328,7 +417,7 @@ class UR5e:
 
         self._stream()
 
-        self.end_time = time.time()
+        self.end_time = time.monotonic()
         if self.start_time is not None:
             actual_dt = self.end_time - self.start_time
             if actual_dt > (1.0 / CONTROL_FREQ):
@@ -336,7 +425,7 @@ class UR5e:
             sleep_time = (1.0 / CONTROL_FREQ) - actual_dt
             if sleep_time > 0:
                 time.sleep(sleep_time)
-        self.start_time = time.time()
+        self.start_time = time.monotonic()
 
         self.steps += 1
         return self.get_observation(), 0, False, {}
