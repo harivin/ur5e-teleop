@@ -1,5 +1,7 @@
+import os
 import re
 import socket
+import struct
 import numpy as np
 
 import time
@@ -13,6 +15,41 @@ _SEQ_RE = re.compile(r'^<seq:(\d+)>\s*')
 _BRACKET_RE = re.compile(r'\[[^\]]*\]\s*')
 
 BUFFER_SIZE = 4096
+# Jitter buffer: the robot follows the phone's pose from a short delay ago, placed on the
+# phone's own frame clock (seq / ARKIT_FPS) and interpolated, so network gaps/bursts don't reach
+# the target. PLAYOUT_DELAY_SEC is the starting delay; 0 = old behavior (newest packet as it arrives).
+PLAYOUT_DELAY_SEC = 0.035
+ARKIT_FPS = 60.0              # nominal; the real frame rate is measured from arrivals
+# The delay then sizes itself to the connection: it covers PLAYOUT_JITTER_PCT of packet lateness
+# seen over the last PLAYOUT_JITTER_WINDOW_SEC. A steady delay feels fine, a changing one doesn't,
+# so it grows at most PLAYOUT_DELAY_GROW s per s (robot runs ~5% slow meanwhile) and shrinks slower.
+PLAYOUT_DELAY_MIN = 0.020
+PLAYOUT_DELAY_MAX = 0.150
+PLAYOUT_JITTER_PCT = 95
+PLAYOUT_JITTER_WINDOW_SEC = 10.0
+PLAYOUT_DELAY_GROW = 0.05
+PLAYOUT_DELAY_SHRINK = 0.01
+# After a WiFi stall the robot holds, then replays the missed motion along the hand's path at up
+# to PLAYOUT_CATCHUP_MAX x speed (closing the gap with time constant PLAYOUT_CATCHUP_TAU) instead
+# of jumping to where the hand is now.
+PLAYOUT_CATCHUP_MAX = 2.0
+PLAYOUT_CATCHUP_TAU = 0.25
+PLAYOUT_SLOW_RATE = 0.95      # when ahead of schedule, run at most 5% slow (never backwards)
+# A freeze longer than this is not replayed (the motion would arrive too late to be useful): the
+# robot stays where it stopped and re-anchors to the phone's current pose, like lifting a mouse.
+# Freeze packets are also left out of the jitter estimate so they don't inflate the delay.
+PLAYOUT_RESYNC_GAP_SEC = 0.2
+# ARKit sometimes loses tracking briefly (fast motion, poor light) and comes back with its world
+# shifted: the phone "teleports". A pose change faster than a hand can move, or a big change across
+# frames the phone itself dropped, is treated like a freeze: re-anchor instead of following it.
+TRACKING_JUMP_SPEED = 3.0         # m/s
+TRACKING_JUMP_ANG_SPEED = 20.0    # rad/s
+TRACKING_JUMP_AFTER_DROP = (0.05, 0.5)  # m, rad across a gap of more than 3 dropped frames
+# Per-run packet timing log for replaying real sessions offline; None = off. Logs both when each
+# packet reached the laptop (kernel timestamp) and when this process read it, to tell network
+# delays apart from this process being too busy to read.
+PACKET_LOG_DIR = os.path.join(os.environ.get('TELEOP_LOG_ROOT', '~/ros2_ws/logs'), 'packets')
+SO_TIMESTAMPNS = 35           # Linux socket option (not exposed by name in Python's socket module)
 STABLE_START_WINDOW_SEC = 0.5
 STABLE_START_STILLNESS_SEC = 0.15
 STABLE_START_MAX_GAP_SEC = 0.20
@@ -56,6 +93,24 @@ CONTROL_MODE_PRESETS = {
 }
 DEFAULT_CONTROL_MODE = 'Intermediate'
 
+
+def _kernel_arrival(ancdata):
+    """When the packet reached the laptop's network stack (vs. when Python got to read it)."""
+    for level, kind, data in ancdata:
+        if level == socket.SOL_SOCKET and kind == SO_TIMESTAMPNS and len(data) >= 16:
+            sec, nsec = struct.unpack('qq', data[:16])
+            return sec + nsec * 1e-9
+    return None
+
+
+def _soft_deadband(vec, width):
+    """Zero inside the deadband, then grows continuously from zero (no snap at the edge)."""
+    norm = np.linalg.norm(vec)
+    if norm <= width:
+        return np.zeros_like(vec)
+    return vec * (norm - width) / norm
+
+
 class iPhoneReader:
 
     def __init__(self, address, port) -> None:
@@ -73,6 +128,21 @@ class iPhoneReader:
         self.latest_pose = {'right': None, 'left': None}
         self.pose_history = {'right': [], 'left': []}
         self._highest_seq = {'right': -1, 'left': -1}
+        self._playout_render = {'right': None, 'left': None}
+        self._playout_last_call = {'right': None, 'left': None}
+        self._playout_delay = {'right': None, 'left': None}
+        self._frame_arrivals = {'right': [], 'left': []}   # (arrival time, seq) for the jitter window
+        self._prev_newest_arrival = {'right': None, 'left': None}
+        self.resync_count = {'right': 0, 'left': 0}
+        self.last_resync_reason = {'right': '', 'left': ''}
+        self._packet_log = None
+        if PACKET_LOG_DIR:
+            log_dir = os.path.expanduser(PACKET_LOG_DIR)
+            os.makedirs(log_dir, exist_ok=True)
+            path = os.path.join(log_dir, time.strftime('packets_%Y%m%d_%H%M%S') + f'_{os.getpid()}.csv')
+            self._packet_log = open(path, 'w')
+            self._packet_log.write('kernel_arrival,read_time,side,seq,command\n')
+            print(f'Logging packet timing to {path}')
         self._lock = threading.Lock()
 
         self.stats = {
@@ -93,6 +163,10 @@ class iPhoneReader:
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             sock.settimeout(0.5)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+            except OSError:
+                pass   # not Linux: kernel_arrival is logged empty
             sock.bind((self.ADDRESS, self.PORT[side]))
             self.socket[side] = sock
             print(f'Listening for {side} iPhone on UDP port {self.PORT[side]}')
@@ -103,17 +177,18 @@ class iPhoneReader:
     def _recv_loop(self, side):
         while self.running:
             try:
-                data, _ = self.socket[side].recvfrom(BUFFER_SIZE)
-            except OSError:
-                continue
-            except socket.timeout:
+                data, ancdata, _, _ = self.socket[side].recvmsg(BUFFER_SIZE, socket.CMSG_SPACE(16))
+            except socket.timeout:   # must come before OSError, which it subclasses
                 if self.connected[side] and self.stats[side]['last_recv'] is not None:
                     if time.time() - self.stats[side]['last_recv'] > self.disconnect_threshold:
                         print(f'[DISCONNECTED] {side} iPhone disconnected')
                         self.connected[side] = False
                 continue
+            except OSError:
+                continue
 
             now = time.time()
+            kernel_t = _kernel_arrival(ancdata)
             if self.stats[side]['last_recv'] is not None:
                 gap = now - self.stats[side]['last_recv']
                 if gap > self.freeze_threshold:
@@ -139,8 +214,13 @@ class iPhoneReader:
 
             text = data.decode('utf8')
             m = _SEQ_RE.match(text)
+            seq = int(m.group(1)) if m else None
+            if self._packet_log is not None:
+                command = _BRACKET_RE.sub('', _SEQ_RE.sub('', text)).split(' ', 1)[0]
+                kernel = f'{kernel_t:.6f}' if kernel_t is not None else ''
+                self._packet_log.write(
+                    f'{kernel},{now:.6f},{side},{"" if seq is None else seq},{command}\n')
             if m:
-                seq = int(m.group(1))
                 if '<Start>' in text:
                     self._highest_seq[side] = seq
                 elif seq < self._highest_seq[side]:
@@ -155,13 +235,34 @@ class iPhoneReader:
                     self._queue[side].append((now, parsed))
                     if parsed['command'] in ['<Idle>', '<Start>', '<Track>', '<End>']:
                         self.latest_pose[side] = (now, parsed['pos'].copy(), parsed['quat'].copy())
-                        self.pose_history[side].append((now, parsed['pos'].copy(), parsed['quat'].copy()))
+                        history = self.pose_history[side]
+                        last_seq = history[-1][3] if history else None
+                        if seq is not None and last_seq is not None and seq < last_seq:
+                            # App restarted (seq went backwards): old frame clock is meaningless
+                            history.clear()
+                            self._frame_arrivals[side].clear()
+                            self._playout_render[side] = None
+                        if seq is None or last_seq is None or seq != last_seq:
+                            if seq is not None and last_seq is not None and history and \
+                                    self._is_tracking_jump(history[-1], parsed, seq):
+                                history.clear()
+                                self._playout_render[side] = None
+                                self.resync_count[side] += 1
+                                self.last_resync_reason[side] = 'phone tracking jump'
+                            history.append((now, parsed['pos'].copy(), parsed['quat'].copy(), seq))
+                            if seq is not None:
+                                arrivals = self._frame_arrivals[side]
+                                arrivals.append((now, seq))
+                                while arrivals[0][0] < now - PLAYOUT_JITTER_WINDOW_SEC:
+                                    arrivals.pop(0)
                         cutoff = now - 2.0
                         self.pose_history[side] = [
                             item for item in self.pose_history[side] if item[0] >= cutoff
                         ]
 
             if time.time() - self._stats_last_print >= 5.0:
+                if self._packet_log is not None:
+                    self._packet_log.flush()
                 for s in ['right', 'left']:
                     st = self.stats[s]
                     if st['total'] > 0:
@@ -207,6 +308,103 @@ class iPhoneReader:
                 self._queue[side] = []
         return result, ""
 
+    def get_playout_pose(self, side, delay=PLAYOUT_DELAY_SEC):
+        """Jitter-buffered pose, same (arrival_time, pos, quat) shape as latest_pose.
+
+        Each frame is placed on the phone's own frame clock (seq), not its arrival time.
+        A playout clock (in frames) renders a delay behind the least-delayed recent packet,
+        interpolating between the two bracketing frames. It never runs past the newest frame
+        (hold during a stall); after a short stall it runs fast to catch up, after a freeze
+        longer than PLAYOUT_RESYNC_GAP_SEC it skips to the present and bumps resync_count.
+        `delay` is the starting delay; it then adapts slowly to the connection's jitter.
+        """
+        with self._lock:
+            latest = self.latest_pose[side]
+            history = [h for h in self.pose_history[side] if h[3] is not None]
+            arrivals = np.array(self._frame_arrivals[side], dtype=float)
+        if latest is None or delay <= 0 or len(history) < 2 or len(arrivals) < 2:
+            return latest
+
+        t_arrive, frame = arrivals[:, 0], arrivals[:, 1]
+        period = self._frame_period(frame, t_arrive)
+        now = time.time()
+        last_call = self._playout_last_call[side]
+        elapsed = max(now - last_call, 0.0) if last_call is not None else 0.0
+
+        lateness = t_arrive - frame * period
+        best = int(np.argmin(lateness))
+        excess = lateness - lateness[best]
+        normal = excess[excess < PLAYOUT_RESYNC_GAP_SEC]   # freezes are resynced, not buffered
+        wanted = np.clip(np.percentile(normal if len(normal) else excess, PLAYOUT_JITTER_PCT),
+                         PLAYOUT_DELAY_MIN, PLAYOUT_DELAY_MAX)
+        current = self._playout_delay[side]
+        if current is None:
+            current = float(np.clip(delay, PLAYOUT_DELAY_MIN, PLAYOUT_DELAY_MAX))
+        current += float(np.clip(wanted - current,
+                                 -PLAYOUT_DELAY_SHRINK * elapsed, PLAYOUT_DELAY_GROW * elapsed))
+        self._playout_delay[side] = current
+
+        # The frame whose best-case arrival time is `current` seconds ago
+        goal = frame[best] + (now - current - t_arrive[best]) / period
+        render = self._playout_render[side]
+        prev_newest = self._prev_newest_arrival[side]
+        self._prev_newest_arrival[side] = latest[0]
+        freeze_gap = latest[0] - prev_newest if prev_newest is not None else 0.0
+        if freeze_gap > PLAYOUT_RESYNC_GAP_SEC:
+            # Too late to replay: skip to the present; the policy re-anchors on resync_count
+            self.resync_count[side] += 1
+            self.last_resync_reason[side] = f'{freeze_gap:.2f}s network freeze'
+            render = goal
+        elif render is None or last_call is None:
+            render = goal
+        else:
+            rate = np.clip(1.0 + (goal - render) * period / PLAYOUT_CATCHUP_TAU,
+                           PLAYOUT_SLOW_RATE, PLAYOUT_CATCHUP_MAX)
+            render += rate * elapsed / period
+        frames = np.array([h[3] for h in history], dtype=float)
+        render = float(np.clip(render, frames[0], frames[-1]))
+        self._playout_render[side] = render
+        self._playout_last_call[side] = now
+
+        if render >= frames[-1]:
+            _, pos, quat, _ = history[-1]
+        elif render <= frames[0]:
+            _, pos, quat, _ = history[0]
+        else:
+            i = int(np.searchsorted(frames, render))
+            a = (render - frames[i - 1]) / (frames[i] - frames[i - 1])
+            pos = (1.0 - a) * history[i - 1][1] + a * history[i][1]
+            r0 = Rotation.from_quat(history[i - 1][2])
+            r1 = Rotation.from_quat(history[i][2])
+            quat = (r0 * Rotation.from_rotvec(a * (r0.inv() * r1).as_rotvec())).as_quat()
+        return (latest[0], pos, quat)
+
+    @staticmethod
+    def _is_tracking_jump(prev, parsed, seq):
+        _, p0, q0, s0 = prev
+        frames = max(seq - s0, 1)
+        dt = frames / ARKIT_FPS
+        dpos = np.linalg.norm(parsed['pos'] - p0)
+        drot = (Rotation.from_quat(q0).inv() * Rotation.from_quat(parsed['quat'])).magnitude()
+        if dpos / dt > TRACKING_JUMP_SPEED or drot / dt > TRACKING_JUMP_ANG_SPEED:
+            return True
+        max_pos, max_rot = TRACKING_JUMP_AFTER_DROP
+        return frames > 4 and (dpos > max_pos or drot > max_rot)
+
+    @staticmethod
+    def _frame_period(frame, t_arrive):
+        """Phone frame period from the least-delayed packets (ARKit may run at e.g. 59.94 fps)."""
+        nominal = 1.0 / ARKIT_FPS
+        t = frame * nominal
+        if t[-1] - t[0] < 2.0:
+            return nominal
+        lateness = t_arrive - t
+        first_half = t < (t[0] + t[-1]) / 2
+        i = int(np.argmin(np.where(first_half, lateness, np.inf)))
+        j = int(np.argmin(np.where(first_half, np.inf, lateness)))
+        drift = (lateness[j] - lateness[i]) / (t[j] - t[i])
+        return nominal * (1.0 + float(np.clip(drift, -0.005, 0.005)))
+
     def stop(self):
         self.running = False
         for side in ['right', 'left']:
@@ -214,6 +412,8 @@ class iPhoneReader:
                 continue
             self.socket[side].close()
             print("Socket Closed")
+        if self._packet_log is not None:
+            self._packet_log.close()
 
 
 class MobilePhonePolicy(BaseTeleopInterface):
@@ -231,6 +431,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.rot_locked = {'right': False, 'left': False}
         self.experiment_running = False
         self._state_lock = threading.Lock()
+        self._seen_resyncs = {'right': 0, 'left': 0}
 
         self.phone_reader = iPhoneReader(address, port)
         self.reset_state()
@@ -292,6 +493,7 @@ class MobilePhonePolicy(BaseTeleopInterface):
         self.reset_origin = {'right': False, 'left': False}
         self.robot_origin = {'right': None, 'left': None}
         self.phone_origin = {'right': None, 'left': None}
+        self._last_target = {'right': None, 'left': None}
 
     def _stable_start_ok(self, side):
         now = time.time()
@@ -487,8 +689,17 @@ class MobilePhonePolicy(BaseTeleopInterface):
             command = self._state[side]["command"]
             waiting_for_start = self._state[side]["needs_fresh_start_after_reset"]
             self._state[side]["gripper_toggle"] = False
-        with self.phone_reader._lock:
-            latest = self.phone_reader.latest_pose[side]
+        if gripper_toggle:
+            # Act on a press whatever else is going on: it used to count only if no pose packet
+            # landed first (~half the time) and never while Start Teleop was held
+            self.target_gripper[side] = 1 - int(robot_obs["gripper_position"] > 0.5)
+            return np.concatenate([np.full(6, -2), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
+        latest = self.phone_reader.get_playout_pose(side)
+        resynced = False
+        resyncs = self.phone_reader.resync_count[side]
+        if resyncs != self._seen_resyncs[side]:
+            self._seen_resyncs[side] = resyncs
+            resynced = True
 
         null_action = np.zeros(6)
 
@@ -508,6 +719,13 @@ class MobilePhonePolicy(BaseTeleopInterface):
                         self.robot_origin[side] = {"pos": robot_pos, "quat": robot_quat}
                         self.phone_origin[side] = {"pos": pos, "quat": quat}
                         self.reset_origin[side] = False
+                elif resynced and self._last_target[side] is not None:
+                    # The hand moved during a network freeze: continue from the last commanded
+                    # target instead of chasing the hand (no jump, no late replay)
+                    self.robot_origin[side] = self._last_target[side]
+                    self.phone_origin[side] = {"pos": pos, "quat": quat}
+                    print(f'[RESYNC] {side}: {self.phone_reader.last_resync_reason[side]}; '
+                          f're-anchored instead of following it')
 
                 if self.robot_origin[side] is None or self.phone_origin[side] is None:
                     return None
@@ -519,19 +737,15 @@ class MobilePhonePolicy(BaseTeleopInterface):
                 R_r0 = Rotation.from_quat(self.robot_origin[side]["quat"])
 
                 delta_world = predicted_pos - self.phone_origin[side]["pos"]
-                delta_local = R_p0.inv().apply(delta_world)
-                if np.linalg.norm(delta_local) < self.position_deadband:
-                    delta_local = np.zeros(3)
+                delta_local = _soft_deadband(R_p0.inv().apply(delta_world), self.position_deadband)
                 target_pos_offset = self.coordinate_change @ delta_local * self.position_gain
                 target_pos = self.robot_origin[side]["pos"] + target_pos_offset
 
                 phone_euler = self.rot_matrix @ (R_p0.inv() * R_p).as_euler('xyz')
-                if np.linalg.norm(phone_euler) < self.rotation_deadband:
-                    phone_euler = np.zeros(3)
-                else:
-                    phone_euler *= self.rotation_gain
+                phone_euler = _soft_deadband(phone_euler, self.rotation_deadband) * self.rotation_gain
                 R_target = Rotation.from_euler('xyz', phone_euler) * R_r0
                 target_rotvec = R_target.as_rotvec()
+                self._last_target[side] = {"pos": target_pos, "quat": R_target.as_quat()}
 
                 return np.concatenate([
                     target_pos,
@@ -551,13 +765,6 @@ class MobilePhonePolicy(BaseTeleopInterface):
                     self._state[side]['vel'] = None
                     self._state[side]['command'] = None
                 return np.concatenate([np.full(6, -1), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
-
-            if gripper_toggle:
-                self.target_gripper[side] = 1 - int(robot_obs["gripper_position"] > 0.5)
-                if command in ['<Reset>', '<End>']:
-                    with self._state_lock:
-                        self._state[side]['command'] = None
-                return np.concatenate([np.full(6, -2), [self.target_gripper[side]], [0], [int(self.rot_locked[side])]])
 
             if command in ['<Reset>', '<End>']:
                 with self._state_lock:

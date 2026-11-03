@@ -6,7 +6,8 @@ class ARSessionManager: NSObject, ObservableObject, ARSessionDelegate {
     var message: String = "<Start> Initializing...!"
 
     @Published var startTrack: Bool = false
-    @Published var startTrackPrevious: Bool = false
+    // Written every AR frame; not @Published, or SwiftUI would redraw the whole UI 60x/s
+    private var startTrackPrevious: Bool = false
     @Published var experimentRunning: Bool = false
     @Published var rotLocked: Bool = false
     @Published var controlMode: String

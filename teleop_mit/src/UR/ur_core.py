@@ -58,6 +58,9 @@ class UR5e:
         self.max_pos_speed = MAX_POS_SPEED
         self.max_rot_speed = MAX_ROT_SPEED
         self._limiter_last_log = 0.0
+        self._servo_last = None
+        self._servo_gaps = []
+        self._servo_stats_last = time.time()
 
 
         while not self.connected:
@@ -262,11 +265,27 @@ class UR5e:
                                     dt, SERVO_LOOKAHEAD, SERVO_GAIN)
             if not ok:
                 raise RuntimeError("servoL failed")
+            self._log_servo_timing()
         except Exception as e:
             self.logger.warn(f"RTDE disconnected: {e}")
             self.connected = False
             if not self._reconnecting:
                 threading.Thread(target=self._reconnect_loop, daemon=True).start()
+
+    def _log_servo_timing(self):
+        """Every 5 s, report how evenly servoL was sent; late sends make the arm step by themselves."""
+        now = time.time()
+        if self._servo_last is not None:
+            self._servo_gaps.append(now - self._servo_last)
+        self._servo_last = now
+        if now - self._servo_stats_last >= 5.0 and self._servo_gaps:
+            gaps = np.array(self._servo_gaps) * 1000
+            self.logger.info(
+                f"[LOOP] servoL every {np.median(gaps):.1f} ms | max gap {gaps.max():.1f} ms | "
+                f"{int(np.sum(gaps > 2000 / CONTROL_FREQ))} sends late by 2x+"
+            )
+            self._servo_gaps = []
+            self._servo_stats_last = now
 
     def close_gripper(self, close=True):
         if self.gripper_client.service_is_ready():

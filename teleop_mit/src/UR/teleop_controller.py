@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import os
 import rclpy
 import threading
 import time
@@ -15,7 +16,9 @@ from .ur_core import UR5e
 
 
 class ExperimentLogger:
-    def __init__(self, save_dir='~/ros2_ws/logs/replays'):
+    def __init__(self, save_dir=None):
+        if save_dir is None:
+            save_dir = Path(os.environ.get('TELEOP_LOG_ROOT', '~/ros2_ws/logs')) / 'replays'
         self.save_dir = Path(save_dir).expanduser()
         self.save_dir.mkdir(parents=True, exist_ok=True)
         self._reset()
@@ -77,7 +80,7 @@ class ExperimentLogger:
 _DEFAULT_CONFIG = str(Path(telemoma.__path__[0]) / 'configs' / 'only_mobile_phone.py')
 
 class TelemomaController:
-    def __init__(self, start_node=True, teleop_config_path=None, robot_ip="192.168.0.101"):
+    def __init__(self, start_node=True, teleop_config_path=None, robot_ip="192.168.0.101", robot="ur5e"):
         if teleop_config_path is None:
             teleop_config_path = _DEFAULT_CONFIG
 
@@ -87,7 +90,11 @@ class TelemomaController:
         self.node = rclpy.create_node('teleop_MIT')
 
         self.teleop_config = SourceFileLoader('conf', teleop_config_path).load_module().teleop_config
-        self.env = UR5e(self.node, robot_ip=robot_ip)
+        if robot == 'franka':
+            from .franka_core import FrankaPanda
+            self.env = FrankaPanda(self.node, robot_ip=robot_ip)
+        else:
+            self.env = UR5e(self.node, robot_ip=robot_ip)
         self.teleop = None
         self.thread = None
         self.running = False
