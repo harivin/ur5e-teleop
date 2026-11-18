@@ -59,6 +59,12 @@ const Eigen::Vector3d kWorkspaceMax(0.85, 0.60, 0.90);
 const std::array<double, 7> kTorqueLimit{{87, 87, 87, 87, 12, 12, 12}};
 // Franka's standard "ready" pose (as in libfranka's examples): centered, gripper pointing down
 const std::array<double, 7> kHomeJoints{{0.0, -M_PI_4, 0.0, -3.0 * M_PI_4, 0.0, M_PI_2, M_PI_4}};
+// Home is a joint-space move (like the UR's moveJ): it works from any pose, including a stretched
+// arm where moving the gripper in a straight line gets stuck. Gains from franka_ros's joint
+// impedance example; all joints arrive together on a smooth cosine profile.
+constexpr double kHomeJointSpeed = 0.4;  // rad/s peak for the joint moving furthest
+const std::array<double, 7> kHomeK{{600, 600, 600, 600, 250, 150, 50}};
+const std::array<double, 7> kHomeD{{50, 50, 50, 50, 30, 25, 15}};
 constexpr double kTorqueLimitFraction = 0.85;  // of the limit, including the arm's own gravity load
 // The spring pulls at most this hard: if the target is unreachable (pressing into the table) it
 // must not keep winding up force until a torque-limit stop
@@ -367,6 +373,9 @@ int main(int argc, char** argv) {
       Eigen::Matrix<double, 6, 1> wrench_i = Eigen::Matrix<double, 6, 1>::Zero();
       Eigen::Vector3d v_ff = Eigen::Vector3d::Zero();  // setpoint linear velocity, base frame
       Eigen::Vector3d w_ff = Eigen::Vector3d::Zero();  // setpoint angular velocity, base frame
+      bool homing = false;
+      Eigen::Matrix<double, 7, 1> home_q0 = Eigen::Matrix<double, 7, 1>::Zero();
+      double home_t = 0.0, home_T = 0.0;
 
       auto callback = [&](const franka::RobotState& rs, franka::Duration period) -> franka::Torques {
         const double dt = std::max(period.toSec(), 0.001);
@@ -376,16 +385,45 @@ int main(int argc, char** argv) {
           if (lock.owns_lock()) target = g_target;  // otherwise keep last copy; never block here
         }
 
+        std::array<double, 7> coriolis_a = model.coriolis(rs);
+        std::array<double, 42> jac_a = model.zeroJacobian(franka::Frame::kEndEffector, rs);
+        Eigen::Map<const Eigen::Matrix<double, 7, 1>> coriolis(coriolis_a.data());
+        Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(jac_a.data());
+        Eigen::Map<const Eigen::Matrix<double, 7, 1>> q(rs.q.data());
+        Eigen::Map<const Eigen::Matrix<double, 7, 1>> dq(rs.dq.data());
+        Eigen::Affine3d tf(Eigen::Matrix4d::Map(rs.O_T_EE.data()));
+        Eigen::Vector3d p = tf.translation();
+        Eigen::Quaterniond o(tf.rotation());
+        Eigen::Matrix<double, 7, 1> tau;
+
+        if (target.mode == 2 && now - target.t_recv < kStaleTargetSec) {
+          // ---- Home: joint-space move to the ready pose
+          if (!homing) {
+            homing = true;
+            home_q0 = q;
+            home_t = 0.0;
+            home_T = std::max(2.0, M_PI_2 * (q_null_home - home_q0).cwiseAbs().maxCoeff() / kHomeJointSpeed);
+          }
+          home_t += dt;
+          const double s_home = home_t >= home_T ? 1.0 : 0.5 - 0.5 * std::cos(M_PI * home_t / home_T);
+          const Eigen::Matrix<double, 7, 1> q_d = home_q0 + s_home * (q_null_home - home_q0);
+          for (int i = 0; i < 7; ++i) tau[i] = kHomeK[i] * (q_d[i] - q[i]) - kHomeD[i] * dq[i];
+          tau += coriolis;
+          // Keep the Cartesian setpoint on the arm so handing back to teleop is seamless
+          p_sp = p;
+          q_sp = o;
+          v_ff.setZero();
+          w_ff.setZero();
+          wrench_i.setZero();
+          q_null = q_null_home;
+          g_clamped = false;
+        } else {
+        homing = false;
         // Where the setpoint should head: the target if fresh and sane, else stay put
         Eigen::Vector3d p_goal = p_sp;
         Eigen::Quaterniond q_goal = q_sp;
         bool clamped = false;
-        if (target.mode == 2 && now - target.t_recv < kStaleTargetSec) {
-          // Home: the gripper heads to the ready pose and the elbow to the ready posture
-          p_goal = p_home;
-          q_goal = q_home;
-          q_null = q_null_home;
-        } else if (target.mode == 1 && g_armed && now - target.t_recv < kStaleTargetSec) {
+        if (target.mode == 1 && g_armed && now - target.t_recv < kStaleTargetSec) {
           Eigen::Vector3d p_clamped = target.p.cwiseMax(g_workspace_min).cwiseMin(kWorkspaceMax);
           clamped = (p_clamped - target.p).norm() > 1e-4;
           if ((p_clamped - p_sp).norm() < kMaxTargetJump) {
@@ -417,16 +455,6 @@ int main(int argc, char** argv) {
         w_ff += (1.0 - std::exp(-dt / kFeedforwardTau)) * (w_now - w_ff);
 
         // Cartesian impedance around the setpoint (same law as libfranka's example) + null space
-        std::array<double, 7> coriolis_a = model.coriolis(rs);
-        std::array<double, 42> jac_a = model.zeroJacobian(franka::Frame::kEndEffector, rs);
-        Eigen::Map<const Eigen::Matrix<double, 7, 1>> coriolis(coriolis_a.data());
-        Eigen::Map<const Eigen::Matrix<double, 6, 7>> J(jac_a.data());
-        Eigen::Map<const Eigen::Matrix<double, 7, 1>> q(rs.q.data());
-        Eigen::Map<const Eigen::Matrix<double, 7, 1>> dq(rs.dq.data());
-        Eigen::Affine3d tf(Eigen::Matrix4d::Map(rs.O_T_EE.data()));
-        Eigen::Vector3d p = tf.translation();
-        Eigen::Quaterniond o(tf.rotation());
-
         Eigen::Matrix<double, 6, 1> err;
         err.head<3>() = p - p_sp;
         if (q_sp.coeffs().dot(o.coeffs()) < 0.0) o.coeffs() *= -1.0;
@@ -445,11 +473,14 @@ int main(int argc, char** argv) {
         v_ref.head<3>() = v_ff;
         v_ref.tail<3>() = w_ff;
         Eigen::Matrix<double, 7, 1> tau_task = J.transpose() * (-K * err - D * (J * dq - v_ref) + wrench_i);
-        // Null-space projector N = I - J^T (J J^T)^-1 J keeps the elbow near its start posture
-        Eigen::Matrix<double, 6, 7> JJt_inv_J = (J * J.transpose()).ldlt().solve(J);
+        // Null-space projector N = I - J^T (J J^T)^-1 J keeps the elbow near its start posture.
+        // Damped (+ 1e-4 I) so it stays sane near a stretched-out, singular arm.
+        Eigen::Matrix<double, 6, 6> JJt = J * J.transpose() + 1e-4 * Eigen::Matrix<double, 6, 6>::Identity();
+        Eigen::Matrix<double, 6, 7> JJt_inv_J = JJt.ldlt().solve(J);
         Eigen::Matrix<double, 7, 7> N = Eigen::Matrix<double, 7, 7>::Identity() - J.transpose() * JJt_inv_J;
         Eigen::Matrix<double, 7, 1> tau_null = N * (k_null * (q_null - q) - 2.0 * std::sqrt(k_null) * dq);
-        Eigen::Matrix<double, 7, 1> tau = tau_task + tau_null + coriolis;
+        tau = tau_task + tau_null + coriolis;
+        }  // end teleop (Cartesian) branch
 
         for (int i = 0; i < 7; ++i) {
           const double lo = kJointMin[i] + kJointLimitMargin, hi = kJointMax[i] - kJointLimitMargin;

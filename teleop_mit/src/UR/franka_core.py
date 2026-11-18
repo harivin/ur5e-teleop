@@ -33,6 +33,7 @@ RESET_POS_SPEED = 0.10          # m/s, Reset drives to Franka's standard ready p
 RESET_ROT_SPEED = 0.30          # rad/s
 HOME_JOINTS = np.array([0.0, -np.pi / 4, 0.0, -3 * np.pi / 4, 0.0, np.pi / 2, np.pi / 4])
 HOME_JOINT_TOL = 0.05           # rad, Reset is done when every joint is this close
+HOME_TIMEOUT_SEC = 30.0         # give up (and hold) if the arm can't get there, e.g. blocked
 HAND_OPEN_WIDTH = 0.07          # m; the Franka Hand opens to ~0.08
 
 _TARGET_FMT = '<12d'
@@ -74,6 +75,7 @@ class FrankaPanda:
         self.max_pos_speed = MAX_POS_SPEED
         self.max_rot_speed = MAX_ROT_SPEED
         self.resetting = False
+        self._reset_started = 0.0
         self.wait_for_release = False   # after a safety stop/reset: ignore Track until the button is released
 
         self._state = None
@@ -219,6 +221,11 @@ class FrankaPanda:
             if np.all(np.abs(self.joint_positions - HOME_JOINTS) < HOME_JOINT_TOL):
                 self.resetting = False
                 self.logger.info("Reset complete (ready pose); press Start Teleop to continue.")
+            elif time.time() - self._reset_started > HOME_TIMEOUT_SEC:
+                self.resetting = False
+                worst = int(np.argmax(np.abs(self.joint_positions - HOME_JOINTS)))
+                self.logger.warn(f"Reset gave up after {HOME_TIMEOUT_SEC:.0f} s (joint {worst + 1} "
+                                 "didn't arrive; blocked?); holding where it is.")
             return
         if self.has_target and time.time() - self.last_target_time > STALE_TARGET_TIMEOUT_SEC:
             self._clear_target()
@@ -240,8 +247,9 @@ class FrankaPanda:
                     self.locked_rotvec = None
                     self.locked_command_rotvec = None
                     self.resetting = True
+                    self._reset_started = time.time()
                     self.wait_for_release = True
-                    self.logger.warn("Reset: moving to the ready pose; motion disabled until fresh Start Teleop.")
+                    self.logger.warn("Reset: moving every joint to the ready pose; motion disabled until fresh Start Teleop.")
                 else:
                     if len(right_hand) >= 9 and right_hand[8] == 1 and not self.rot_locked:
                         self.locked_rotvec = self._snap_to_nearest_90(self._current_pose()[3:])

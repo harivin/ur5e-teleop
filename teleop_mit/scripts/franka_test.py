@@ -4,6 +4,7 @@
     python3 franka_test.py hold     # hold the current pose for 10 s
     python3 franka_test.py nudge    # hold, then 2 cm up and back down slowly
     python3 franka_test.py sweep    # hold, then +/-5 cm side to side; measures how far the arm lags
+    python3 franka_test.py home     # move every joint slowly to Franka's ready pose (rescue / park)
 
 Keep the activation device in hand. Gripper homing (fingers open and close) runs at startup.
 """
@@ -74,6 +75,13 @@ def main():
     try:
         home = env._current_pose()
         print(f'Start pose {np.round(home[:3], 4)}; mode {env.robot_mode}', flush=True)
+        if mode == 'home':
+            env.resetting, env._reset_started = True, time.time()
+            print('Moving every joint to the ready pose (slow)...', flush=True)
+            while env.resetting:
+                env.step(None)
+            print(f'[home] joints {np.round(env.joint_positions, 3)} | mode {env.robot_mode}', flush=True)
+            return
         run(env, 2.0 if mode == 'sweep' else 10.0, lambda t: None, 'hold')
         if mode == 'nudge':
             up = home.copy()
